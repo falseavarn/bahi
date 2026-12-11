@@ -1,8 +1,8 @@
 //! Every row, searchable. Select a row to see its full narration or to make a rule from it.
 
 use crate::{App, Screen, data, theme};
-use eframe::egui::{self, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
+use eframe::egui::{self, RichText};
+use fastframe_ui::{Column, Size, Table, TableCell, TableDelegate, TableState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Dir {
@@ -21,6 +21,7 @@ pub struct State {
     dir: Dir,
     /// Index into `Data::txs`.
     pub selected: Option<usize>,
+    table: TableState,
 }
 
 impl State {
@@ -53,34 +54,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let s = &mut app.transactions;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut s.query)
-                .hint_text("Search narration, merchant, category or tag")
-                .desired_width(320.0),
+            fastframe_ui::Input::new(&mut s.query)
+                .placeholder("Search narration, merchant, category or tag")
+                .width(320.0),
         );
-        egui::ComboBox::from_id_salt("tx_category")
-            .selected_text(s.category.clone().unwrap_or_else(|| "Any category".into()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut s.category, None, "Any category");
-                ui.selectable_value(
-                    &mut s.category,
-                    Some("Uncategorized".to_string()),
-                    "Uncategorized",
-                );
-                for c in cats {
-                    ui.selectable_value(&mut s.category, Some(c.clone()), c);
-                }
-            });
-        egui::ComboBox::from_id_salt("tx_tag")
-            .selected_text(s.tag.clone().unwrap_or_else(|| "Any tag".into()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut s.tag, None, "Any tag");
-                for (t, n) in &app.data.tags {
-                    ui.selectable_value(&mut s.tag, Some(t.clone()), format!("{t} ({n})"));
-                }
-            });
-        ui.selectable_value(&mut s.dir, Dir::All, "All");
-        ui.selectable_value(&mut s.dir, Dir::Debits, "Debits");
-        ui.selectable_value(&mut s.dir, Dir::Credits, "Credits");
+        let mut all_cats = vec![("Uncategorized".to_string(), "Uncategorized".to_string())];
+        all_cats.extend(cats.iter().map(|c| (c.clone(), c.clone())));
+        theme::dropdown(
+            ui,
+            "tx_category",
+            &mut s.category,
+            "Any category",
+            160.0,
+            all_cats,
+        );
+        let tags: Vec<_> = app
+            .data
+            .tags
+            .iter()
+            .map(|(t, n)| (t.clone(), format!("{t} ({n})")))
+            .collect();
+        theme::dropdown(ui, "tx_tag", &mut s.tag, "Any tag", 140.0, tags);
+        theme::choice(
+            ui,
+            &mut s.dir,
+            &[
+                (Dir::All, "All"),
+                (Dir::Debits, "Debits"),
+                (Dir::Credits, "Credits"),
+            ],
+        );
     });
 
     let q = s.query.to_lowercase();
@@ -133,99 +136,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         0.0
     };
     let table_h = (ui.available_height() - detail_h - 8.0).max(120.0);
-    let mut clicked = None;
-    TableBuilder::new(ui)
-        .striped(true)
-        .sense(Sense::click())
-        .max_scroll_height(table_h)
-        .column(Column::exact(96.0))
-        .column(Column::exact(130.0))
-        .column(Column::exact(130.0))
-        .column(Column::exact(150.0))
-        .column(Column::exact(120.0))
-        .column(Column::exact(130.0))
-        .column(Column::remainder().clip(true))
-        .header(22.0, |mut h| {
-            for (i, t) in [
-                "Date",
-                "Amount",
-                "Balance",
-                "Merchant",
-                "Category",
-                "Tags",
-                "Narration",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                h.col(|ui| {
-                    ui.with_layout(
-                        if i == 1 || i == 2 {
-                            egui::Layout::right_to_left(egui::Align::Center)
-                        } else {
-                            egui::Layout::left_to_right(egui::Align::Center)
-                        },
-                        |ui| ui.label(theme::muted(t)),
-                    );
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(22.0, shown.len(), |mut row| {
-                let i = shown[row.index()];
-                let t = &app.data.txs[i];
-                row.set_selected(app.transactions.selected == Some(i));
-                row.col(|ui| {
-                    ui.label(RichText::new(t.txn.date.format("%d %b %Y").to_string()).monospace());
-                });
-                row.col(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let r = RichText::new(theme::inr(t.txn.amount, true)).monospace();
-                        ui.label(if t.txn.amount > 0 {
-                            r.color(theme::CREDIT)
-                        } else {
-                            r
-                        });
-                    });
-                });
-                row.col(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(theme::inr(t.txn.balance, false))
-                                .monospace()
-                                .color(theme::MUTED),
-                        )
-                    });
-                });
-                row.col(|ui| {
-                    ui.label(t.merchant.as_deref().unwrap_or(""));
-                });
-                row.col(|ui| {
-                    match t.category.as_deref() {
-                        Some(c) => ui.label(c),
-                        None => ui.label(theme::muted("Uncategorized")),
-                    };
-                });
-                row.col(|ui| {
-                    let all = t.all_tags();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for g in &all {
-                            theme::dot(ui, app.data.tag_color(g));
-                            ui.label(theme::muted(g.clone()));
-                        }
-                    })
-                    .response
-                    .on_hover_text(all.join(", "));
-                });
-                row.col(|ui| {
-                    ui.label(&t.txn.narration);
-                });
-                if row.response().clicked() {
-                    clicked = Some(i);
-                }
-            });
-        });
+    let columns = [
+        Column::new("date", "Date").width(110.0),
+        Column::new("amount", "Amount").width(130.0).text_right(),
+        Column::new("balance", "Balance").width(130.0).text_right(),
+        Column::new("merchant", "Merchant").width(150.0),
+        Column::new("category", "Category").width(130.0),
+        Column::new("tags", "Tags").width(130.0),
+        Column::new("narration", "Narration").width(300.0).fill(),
+    ];
+    let mut table_state = std::mem::take(&mut app.transactions.table);
+    match app.transactions.selected {
+        Some(i) => table_state.selection.select(i as u64),
+        None => table_state.selection.clear(),
+    }
+    let resp = Table::new(&mut table_state, &columns)
+        .id_salt("transactions")
+        .size(Size::Small)
+        .bordered(false)
+        .stripe(true)
+        .max_height(table_h)
+        .show(
+            ui,
+            &mut Rows {
+                data: &app.data,
+                shown: &shown,
+            },
+        );
+    app.transactions.table = table_state;
+    let clicked = resp.clicked.map(|row| shown[row]);
     if let Some(i) = clicked {
         app.transactions.selected = if app.transactions.selected == Some(i) {
             None
@@ -261,7 +200,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     &t.txn.reference
                 }
             )));
-            if ui.button("Make a rule from this").clicked() {
+            if ui
+                .add(fastframe_ui::Button::new("Make a rule from this"))
+                .clicked()
+            {
                 app.patterns.start_from(&narration, merchant.as_deref());
                 app.screen = Screen::Patterns;
             }
@@ -285,12 +227,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             let s = &mut app.transactions;
             let r = ui.add(
-                egui::TextEdit::singleline(&mut s.new_tag)
-                    .hint_text("Add a tag")
-                    .desired_width(120.0),
+                fastframe_ui::Input::new(&mut s.new_tag)
+                    .placeholder("Add a tag")
+                    .width(120.0),
             );
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Add tag").clicked() || enter) && !s.new_tag.trim().is_empty() {
+            if (ui.add(fastframe_ui::Button::new("Add tag")).clicked() || enter)
+                && !s.new_tag.trim().is_empty()
+            {
                 add = Some(std::mem::take(&mut s.new_tag));
             }
         });
@@ -316,6 +260,68 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let keep = app.transactions.selected;
             app.reload();
             app.transactions.selected = keep;
+        }
+    }
+}
+
+/// The rows of the Transactions table: `shown` holds indices into `Data::txs`.
+struct Rows<'a> {
+    data: &'a data::Data,
+    shown: &'a [usize],
+}
+
+impl TableDelegate for Rows<'_> {
+    fn row_count(&self) -> usize {
+        self.shown.len()
+    }
+
+    fn row_key(&self, row: usize) -> u64 {
+        self.shown[row] as u64
+    }
+
+    fn cell(&mut self, ui: &mut egui::Ui, cell: &TableCell<'_>) {
+        let t = &self.data.txs[self.shown[cell.row]];
+        match cell.column {
+            0 => {
+                cell.label(
+                    ui,
+                    theme::num(t.txn.date.format("%d %b %Y").to_string(), None),
+                );
+            }
+            1 => {
+                let credit = (t.txn.amount > 0).then_some(theme::CREDIT);
+                cell.label(ui, theme::num(theme::inr(t.txn.amount, true), credit));
+            }
+            2 => {
+                cell.label(
+                    ui,
+                    theme::num(theme::inr(t.txn.balance, false), Some(theme::MUTED)),
+                );
+            }
+            3 => {
+                cell.label(ui, t.merchant.clone().unwrap_or_default());
+            }
+            4 => {
+                match t.category.as_deref() {
+                    Some(c) => cell.label(ui, c),
+                    None => cell.label(ui, theme::muted("Uncategorized")),
+                };
+            }
+            5 => {
+                let all = t.all_tags();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for g in &all {
+                        theme::dot(ui, self.data.tag_color(g));
+                        ui.label(theme::muted(g.clone()));
+                    }
+                })
+                .response
+                .on_hover_text(all.join(", "));
+            }
+            _ => {
+                cell.label(ui, t.txn.narration.clone());
+            }
         }
     }
 }
