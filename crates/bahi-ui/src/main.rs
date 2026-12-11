@@ -2,6 +2,7 @@
 
 mod accounts;
 mod data;
+mod export;
 mod outlook;
 mod overview;
 mod patterns;
@@ -98,6 +99,7 @@ pub struct App {
     pub transactions: transactions::State,
     pub outlook: outlook::State,
     pub patterns: patterns::State,
+    pub export: export::State,
 }
 
 impl App {
@@ -137,6 +139,7 @@ impl App {
             transactions: Default::default(),
             outlook: Default::default(),
             patterns: Default::default(),
+            export: export::State::new(std::env::var_os("BAHI_EXPORT").is_some()),
         })
     }
 
@@ -274,9 +277,18 @@ impl eframe::App for App {
         self.finish_jobs();
         self.take_picked(&ctx);
         self.dev_screenshot(&ctx);
+        self.take_restore();
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let path = f.path().to_path_buf();
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            {
+                self.restore_file(&path);
+                continue;
+            }
             self.screen = Screen::Accounts;
-            self.start_job(&ctx, f.path().to_path_buf());
+            self.start_job(&ctx, path);
         }
         ctx.input_mut(|i| {
             for (screen, _, key) in Screen::ALL {
@@ -295,6 +307,7 @@ impl eframe::App for App {
             .exact_size(184.0)
             .show(ui, |ui| self.nav(ui));
         egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
+        self.export_window(&ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(e) = self.error.clone() {
                 ui.horizontal(|ui| {
@@ -383,6 +396,9 @@ impl App {
                     .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export and backup").clicked() {
+                    self.export.open = true;
+                }
                 if let Some(d) = self.data.as_of {
                     ui.label(theme::muted(format!("Statements run to {}", d.format("%d %b %Y"))));
                 }

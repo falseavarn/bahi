@@ -37,8 +37,15 @@ UI (`bahi-ui`, run with `cargo run -p bahi-ui`; database at `$BAHI_DB` or `~/.lo
 * Import runs on a worker thread. The password is held only until the file is read.
 * Look: FalseAvarn dark theme, Ember for the primary button and the current selection only, credits green, debits neutral, Indian digit grouping. Fonts: Inter, Space Grotesk (headings), JetBrains Mono (numbers), copied from Folio with their OFL notices.
 * Icon: `logo.svg` (repo root) is the source mark, drawn by the founder. `crates/bahi-ui/assets/icons/` holds the FalseAvarn-style tile (`bahi.svg`: Obsidian tile, Canvas outline, Ember tie), a bolder `bahi-small.svg` for 16 to 32 px, the mark alone (`mark.svg`), PNGs from 16 to 1024 px, `icon.png` (256 px, used as the window icon) and `bahi.ico` (16, 32, 48, 256). No `.icns` yet.
+* Project files: `LICENSE` (MIT, copyright FalseAvarn, 2026) and `README.md`. The workspace sets `license = "MIT"`. The OFL font notices stay beside the fonts.
+* Export and backup (`bahi_core::export`, `bahi_core::backup`, UI window `export.rs`, opened by "Export and backup" in the top bar):
+  * `Report::build` does the sums once. PDF, HTML and CSV only lay them out. It follows the top-bar account and "Count transfers", plus an optional calendar year.
+  * PDF: A4, embedded Inter and Space Grotesk Bold (they have the rupee sign), a pie chart per account, an expense list per account. HTML: one self-contained page with a tab per account, SVG charts, a search box on the rows, print styles. CSV: expenses only. TOML: all user data with merchant and category per row.
+  * PDF and HTML show only the last 4 characters of customer ID and account number. TOML and backup keep them in full.
+  * `bahi_backup.toml`: accounts with rows, and user patterns. "Restore from backup" (or dropping a `.toml` file on the window) adds what is missing and skips duplicates. A bad file changes nothing.
+* Dev hooks: `BAHI_EXPORT=1` opens the export window. Example `export_all <db> <dir>` writes every format and checks that a backup restores identically.
 * Dev hooks: `BAHI_SHOT=file.ppm` saves one frame and exits, `BAHI_SCREEN=1..5` picks the screen. `crates/bahi-core/examples/seed_db.rs` fills a test database from real PDFs.
 
 Not built: export, per-row category override, light theme, DESIGN.md (`/impeccable document`), UI tests, packaging.
 
-Open: open-source license. Registry and catalog entries.
+Open: registry and catalog entries on falseavarn.com. A Bahi section in the Privacy Policy before release.

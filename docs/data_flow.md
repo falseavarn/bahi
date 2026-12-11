@@ -26,3 +26,7 @@ flowchart LR
 ```
 
 Files: `crates/bahi-ui/src/main.rs` (shell and import jobs), `data.rs` (load), one file per screen.
+
+## Export and backup
+
+Store -> `export::collect` (categorize, match own transfers) -> `Report::build` (sums, projections) -> PDF, HTML, CSV writers. `export::data_toml` and `Store::backup` write TOML straight from the rows. `Store::restore` reads a backup, checks all of it, then adds rows through the same `import` path as a statement, so duplicates are skipped. Nothing leaves the computer.

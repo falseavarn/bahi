@@ -1,20 +1,13 @@
 //! Everything the screens read. It is loaded from the store, and reloaded after a change.
 
 use bahi_core::{
-    Txn,
     patterns::{Categorizer, Pattern},
     reports::Row,
     store::{Account, Store},
-    transfers::{Leg, match_own},
 };
 use chrono::NaiveDate;
 
-pub struct Tx {
-    pub account_id: i64,
-    pub txn: Txn,
-    pub merchant: Option<String>,
-    pub category: Option<String>,
-}
+pub use bahi_core::export::Tx;
 
 pub struct AccountInfo {
     pub account: Account,
@@ -39,7 +32,8 @@ impl Data {
     pub fn load(store: &Store) -> Result<Data, String> {
         let user_patterns = store.patterns().map_err(|e| e.to_string())?;
         let categorizer = Categorizer::new(&user_patterns)?;
-        let (mut accounts, mut txs) = (Vec::new(), Vec::new());
+        let (txs, own_moves) = bahi_core::export::collect(store, &categorizer)?;
+        let mut accounts = Vec::new();
         for account in store.accounts().map_err(|e| e.to_string())? {
             let rows = store.txns(account.id).map_err(|e| e.to_string())?;
             accounts.push(AccountInfo {
@@ -47,39 +41,9 @@ impl Data {
                 from: rows.first().map(|t| t.date),
                 to: rows.last().map(|t| t.date),
                 balance: rows.last().map(|t| t.balance),
-                account: account.clone(),
+                account,
             });
-            for txn in rows {
-                let p = categorizer.categorize(&txn.narration);
-                txs.push(Tx {
-                    account_id: account.id,
-                    merchant: p.map(|p| p.merchant.clone()),
-                    category: p.map(|p| p.category.clone()),
-                    txn,
-                });
-            }
         }
-        // Rows no rule claimed (or called Transfers) can be halves of a move between own accounts.
-        let open: Vec<usize> = (0..txs.len())
-            .filter(|&i| txs[i].category.as_deref().is_none_or(|c| c == "Transfers"))
-            .collect();
-        let legs: Vec<Leg> = open
-            .iter()
-            .map(|&i| Leg {
-                account: txs[i].account_id,
-                date: txs[i].txn.date,
-                amount: txs[i].txn.amount,
-            })
-            .collect();
-        let mut own_moves = 0;
-        for (&i, hit) in open.iter().zip(match_own(&legs)) {
-            if hit {
-                own_moves += 1;
-                txs[i].merchant = Some("Own transfer".into());
-                txs[i].category = Some("Transfers".into());
-            }
-        }
-        txs.sort_by_key(|t| std::cmp::Reverse(t.txn.date));
         let as_of = txs.first().map(|t| t.txn.date);
         Ok(Data {
             accounts,

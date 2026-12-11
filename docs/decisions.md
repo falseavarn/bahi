@@ -111,3 +111,17 @@ Reason: the first seed rule `^NEFT` hid salary and broker payouts, so income rea
 Reason: matches Folio and Tally (Obsidian tile with 22% corner radius, round-capped strokes, Canvas plus one identity color). The tie is the cloth tie of a bahi-khata.
 Small sizes use a separate file (`bahi-small.svg`, larger mark, smaller radius) because the stroke is under 1 px at 16 px. At 16 px the mark is still faint. Check again if the taskbar looks muddy.
 Rejected: black strokes (the source file) on the tile, because FalseAvarn icons use Canvas on Obsidian.
+
+## 2026-12-11: MIT license, copyright FalseAvarn
+
+Reason: founder instruction. MIT is short and permissive. The publisher name matches the organization rule (the publisher is "FalseAvarn").
+The bundled fonts keep their own SIL OFL notices.
+Rejected: Apache-2.0 (patent clause not needed for this app).
+
+## 2026-12-11: Exports share one report model, and backup shares the TOML layout
+
+Reason: one `Report::build` keeps PDF, HTML and CSV in agreement. The data export and the backup use one TOML layout (the export adds merchant, category and a summary, which a restore ignores), so there is one schema to keep.
+PDF is drawn with `pdf_oxide`'s writer, which is already a dependency, so no new PDF crate. New dependencies: `serde` and `toml`, because a hand-written TOML reader would be a risk for a restore.
+Reports can be shared, so PDF and HTML mask IDs. The user's own TOML files keep them in full, and the window says so.
+Fonts are passed in by the UI (`Fonts`), so `bahi-core` holds no assets.
+Rejected: Ember on the export buttons (Ember stays for the one primary action on a screen). A CSV with transfers (CSV is "expenses only").

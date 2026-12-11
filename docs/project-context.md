@@ -16,7 +16,7 @@ Status (2026-12-11): planning only. No code exists. The name and color are confi
 ## Confirmed requirements (2026-12-11)
 
 * Rust desktop app. UI toolkit: `eframe`/`egui` (decided 2026-12-11).
-* Open source. The license is not chosen yet.
+* Open source, MIT license (chosen 2026-12-11).
 * Import bank statements as PDF or TXT. A statement covers one month or one year.
 * Read the customer ID from the statement. Use it as the primary key of a bank account.
 * Maintain banks and accounts.
@@ -39,7 +39,7 @@ Bahi has a UI. The FalseAvarn design system applies. Bahi uses `egui`, as Folio 
 
 ## Open decisions
 
-* Open-source license. Statement parsers and sample files must not contain real personal data.
+* Statement parsers and sample files must not contain real personal data.
 * Statement layouts per bank. Start with one bank that the founder names.
 * Whether to encrypt the database. The statement password must never be stored.
 * Privacy Policy section for Bahi on falseavarn.com. It must exist before release.
