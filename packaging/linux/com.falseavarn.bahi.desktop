@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Bahi
+GenericName=Expense tracker
+Comment=A private expense tracker that reads bank statements on your computer
+Exec=bahi
+Icon=com.falseavarn.bahi
+Terminal=false
+Categories=Office;Finance;
+Keywords=expenses;bank;statements;budget;money;
+StartupWMClass=com.falseavarn.bahi

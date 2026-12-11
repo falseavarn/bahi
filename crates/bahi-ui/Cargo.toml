@@ -3,6 +3,9 @@ name = "bahi-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+description.workspace = true
 
 [[bin]]
 name = "bahi"
@@ -11,8 +14,29 @@ path = "src/main.rs"
 [dependencies]
 bahi-core = { path = "../bahi-core" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+dirs = "6"
 eframe = "0.38.0"
 egui-phosphor = "0.15"
 egui_extras = "0.38.0"
 fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Debian package: `cargo deb -p bahi-ui`.
+[package.metadata.deb]
+name = "bahi"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+extended-description = "Bahi reads HDFC, Axis and IDFC First statements on your computer, sorts the rows into categories, and shows where the money went. It sends nothing out."
+assets = [
+  ["target/release/bahi", "usr/bin/bahi", "755"],
+  ["../../packaging/linux/com.falseavarn.bahi.desktop", "usr/share/applications/com.falseavarn.bahi.desktop", "644"],
+  ["../../packaging/linux/com.falseavarn.bahi.metainfo.xml", "usr/share/metainfo/com.falseavarn.bahi.metainfo.xml", "644"],
+  ["assets/icons/bahi-256.png", "usr/share/icons/hicolor/256x256/apps/com.falseavarn.bahi.png", "644"],
+  ["assets/icons/bahi-48.png", "usr/share/icons/hicolor/48x48/apps/com.falseavarn.bahi.png", "644"],
+  ["assets/icons/bahi.svg", "usr/share/icons/hicolor/scalable/apps/com.falseavarn.bahi.svg", "644"],
+  ["../../LICENSE", "usr/share/doc/bahi/copyright", "644"],
+]

@@ -226,3 +226,10 @@ Reason: the founder saw the main window land with its top-left corner at the scr
 Decision: the window opens at the app size (1280 by 820), borderless and transparent, with the splash card drawn in its middle. Nothing resizes, so the compositor centers it when it maps. This supersedes "the window starts as the small borderless splash and grows into the app window".
 Rejected: calling `center_on_screen` after the grow (no effect on Wayland). A second window for the app (the founder did not want two windows).
 Limits: during the 2 s splash the transparent area still takes mouse clicks. A screen smaller than 1280 by 820 clips the window as before. Not yet seen on a real Wayland desktop after this change.
+
+## 2026-12-12: Release prep
+
+Reason: the founder asked for one app folder, an About dialog, and release targets for Windows and Linux.
+Decision: data folder is `falseavarn/bahi` under the local app data folder (`dirs::data_local_dir`), and the old `bahi` folder moves there once. This supersedes the old path `$XDG_DATA_HOME/bahi`. Targets: Linux x86_64 (`.deb`, `.tar.gz`) and Windows x86_64 (portable `.zip`, per-user Inno Setup installer). Distribution starts with GitHub Releases and a page on falseavarn.com; Flathub and winget come next. No auto-update, because Bahi sends nothing out. App id is `com.falseavarn.bahi`.
+Rejected: an AppImage and macOS builds for now (more setup, no request). Code signing is not done; Windows SmartScreen will warn until it is.
+Limits: the workflow and the Windows build were never run. The About dialog and the folder move were not tried on a real data folder.

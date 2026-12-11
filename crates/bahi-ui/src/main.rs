@@ -1,10 +1,15 @@
+// A release build on Windows is a window app, so no console opens behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Bahi: a local-first expense tracker. All logic is in `bahi-core`; this crate draws it.
 
+mod about;
 mod accounts;
 mod data;
 mod export;
 mod outlook;
 mod overview;
+mod paths;
 mod patterns;
 mod splash;
 mod theme;
@@ -129,6 +134,8 @@ pub struct App {
     pub outlook: outlook::State,
     pub patterns: patterns::State,
     pub export: export::State,
+    /// The About dialog is open.
+    pub about: bool,
 }
 
 impl App {
@@ -173,6 +180,7 @@ impl App {
                     .ok()
                     .and_then(|s| s.parse().ok()),
             ),
+            about: std::env::var_os("BAHI_ABOUT").is_some(),
             export: export::State::new(std::env::var_os("BAHI_EXPORT").is_some()),
         }
     }
@@ -331,6 +339,9 @@ impl eframe::App for App {
                 }
             }
         });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+            self.about = !self.about;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.screen = Screen::Accounts;
             self.pick_files(&ctx);
@@ -343,6 +354,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.nav(ui));
         egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
         self.export_window(&ctx);
+        self.about_window(&ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(e) = self.error.clone() {
                 ui.horizontal(|ui| {
@@ -418,40 +430,24 @@ impl App {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(8.0);
+            // Lowest in the rail, like the settings icon in VS Code.
+            if rail_icon(
+                ui,
+                egui_phosphor::regular::QUESTION,
+                "About Bahi",
+                "About Bahi  (F1)",
+                self.about,
+            ) {
+                self.about = !self.about;
+            }
             let (screen, name, _, icon) = Screen::ALL[last];
             self.rail_button(ui, screen, name, icon, last + 1);
-            let lock = ui.label(
-                RichText::new(egui_phosphor::regular::LOCK_SIMPLE)
-                    .size(16.0)
-                    .color(theme::MUTED.gamma_multiply(0.6)),
-            );
-            lock.on_hover_text("Everything stays on this computer. Ctrl+O imports statements.");
         });
     }
 
     fn rail_button(&mut self, ui: &mut egui::Ui, screen: Screen, name: &str, icon: &str, n: usize) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(RAIL, 48.0), egui::Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         let selected = self.screen == screen;
-        let color = if selected {
-            theme::EMBER
-        } else if resp.hovered() {
-            egui::Color32::WHITE
-        } else {
-            theme::MUTED
-        };
-        if selected {
-            let bar = egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(2.0, 32.0));
-            ui.painter().rect_filled(bar, 1.0, theme::EMBER);
-        }
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            icon,
-            egui::FontId::proportional(24.0),
-            color,
-        );
-        if resp.on_hover_text(format!("{name}  (Ctrl+{n})")).clicked() {
+        if rail_icon(ui, icon, name, &format!("{name}  (Ctrl+{n})"), selected) {
             self.screen = screen;
         }
     }
@@ -479,6 +475,31 @@ impl App {
     }
 }
 
+/// One icon in the rail. True when clicked. The chosen one has an Ember icon and bar.
+fn rail_icon(ui: &mut egui::Ui, icon: &str, name: &str, tip: &str, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(RAIL, 48.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let color = if selected {
+        theme::EMBER
+    } else if resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        theme::MUTED
+    };
+    if selected {
+        let bar = egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(2.0, 32.0));
+        ui.painter().rect_filled(bar, 1.0, theme::EMBER);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(24.0),
+        color,
+    );
+    resp.on_hover_text(tip).clicked()
+}
+
 /// Width of the icon rail.
 const RAIL: f32 = 52.0;
 
@@ -486,11 +507,8 @@ fn db_path() -> String {
     if let Ok(p) = std::env::var("BAHI_DB") {
         return p;
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("bahi/bahi.db").to_string_lossy().into_owned()
+    paths::migrate();
+    paths::db_path().to_string_lossy().into_owned()
 }
 
 fn main() -> eframe::Result {
@@ -504,6 +522,7 @@ fn main() -> eframe::Result {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_title("Bahi")
+                .with_app_id("com.falseavarn.bahi")
                 .with_icon(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/icon.png"))
                         .expect("icon.png is valid"),

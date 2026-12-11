@@ -1,0 +1,75 @@
+# Builds Bahi for Linux and Windows when a tag like v0.1.0 is pushed, and attaches the files to a
+# draft GitHub release. A person checks the draft, then publishes it. See docs/release.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  linux:
+    needs: test
+    runs-on: ubuntu-22.04 # the oldest common glibc, so the binary runs on most distributions
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-deb --locked
+      - run: cargo build --release --locked -p bahi-ui
+      - name: Package
+        run: |
+          VERSION=$(cargo pkgid -p bahi-ui | sed 's/.*[#@]//')
+          mkdir -p dist stage/bahi-$VERSION
+          cargo deb -p bahi-ui --no-build -o dist/bahi-$VERSION-linux-amd64.deb
+          cp target/release/bahi LICENSE stage/bahi-$VERSION/
+          cp packaging/linux/* crates/bahi-ui/assets/icons/bahi-256.png stage/bahi-$VERSION/
+          tar -C stage -czf dist/bahi-$VERSION-linux-x86_64.tar.gz bahi-$VERSION
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist/* }
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p bahi-ui
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = (cargo pkgid -p bahi-ui) -replace '.*[#@]', ''
+          New-Item -ItemType Directory -Force dist, stage/bahi-$v | Out-Null
+          Copy-Item target/release/bahi.exe, LICENSE stage/bahi-$v/
+          Compress-Archive -Path stage/bahi-$v -DestinationPath dist/bahi-$v-windows-x86_64-portable.zip
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=$v packaging\windows\bahi.iss
+      # shortcut: the installer and the exe are not signed yet. Windows SmartScreen warns on first run.
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: dist/*

@@ -40,3 +40,7 @@ Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Pattern t
 ## Categories, patterns, tags (CRUD)
 
 UI (`patterns.rs` dialogs and confirms) -> `Store` (`add_category`, `rename_category`, `delete_category`, `add_pattern`, `update_pattern`, `delete_pattern`, `set_pattern_tags`, `set_tag_patterns`, `create_tag`, `rename_tag`, `delete_tag`) -> SQLite (`categories`, `patterns`, `pattern_tags`, `tag_colors`, `txn_tags`) -> `App::reload` -> `Data::load`. First open of an older database runs `Store::migrate` (version 1).
+
+## Files on disk
+
+All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app data folder): `bahi.db`, and the `.before-categories` copy that `Store::open` makes before the version 1 migration. `BAHI_DB` overrides the database path for development. Nothing leaves the computer.

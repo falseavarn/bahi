@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.falseavarn.bahi</id>
+  <name>Bahi</name>
+  <summary>A private expense tracker that reads bank statements on your computer</summary>
+  <developer_name>FalseAvarn</developer_name>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://falseavarn.com</url>
+  <launchable type="desktop-id">com.falseavarn.bahi.desktop</launchable>
+  <description>
+    <p>Bahi reads HDFC, Axis and IDFC First statements on your computer, sorts the rows into categories, and shows where the money went.</p>
+    <p>It sends nothing out. Your data stays in one folder on your computer.</p>
+  </description>
+  <content_rating type="oars-1.1"/>
+  <provides><binary>bahi</binary></provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-12"/>
+  </releases>
+</component>
