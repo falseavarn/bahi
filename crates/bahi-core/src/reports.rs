@@ -64,6 +64,27 @@ fn flow(r: &Row, o: &Options) -> Flow {
     }
 }
 
+/// Spending in paise if the row counts as spending. A refund is negative.
+pub fn spend_of(r: &Row, o: &Options) -> Option<i64> {
+    match flow(r, o) {
+        Flow::Spend(a) => Some(a),
+        _ => None,
+    }
+}
+
+/// Income in paise if the row counts as income.
+pub fn income_of(r: &Row, o: &Options) -> Option<i64> {
+    match flow(r, o) {
+        Flow::Income(a) => Some(a),
+        _ => None,
+    }
+}
+
+/// True when the row is left out of every total (an excluded category).
+pub fn is_ignored(r: &Row, o: &Options) -> bool {
+    matches!(flow(r, o), Flow::Ignore)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Period {
     Day,
