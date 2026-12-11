@@ -1,0 +1,423 @@
+//! Bahi: a local-first expense tracker. All logic is in `bahi-core`; this crate draws it.
+
+mod accounts;
+mod data;
+mod outlook;
+mod overview;
+mod patterns;
+mod theme;
+mod transactions;
+
+use bahi_core::{
+    Statement,
+    bank::{self, Bank},
+    pdf::{self, PdfError},
+    reports::Options,
+    store::Store,
+};
+use data::Data;
+use eframe::egui::{self, RichText, vec2};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Overview,
+    Transactions,
+    Outlook,
+    Patterns,
+    Accounts,
+}
+
+impl Screen {
+    const ALL: [(Screen, &'static str, egui::Key); 5] = [
+        (Screen::Overview, "Overview", egui::Key::Num1),
+        (Screen::Transactions, "Transactions", egui::Key::Num2),
+        (Screen::Outlook, "Outlook", egui::Key::Num3),
+        (Screen::Patterns, "Patterns", egui::Key::Num4),
+        (Screen::Accounts, "Accounts", egui::Key::Num5),
+    ];
+}
+
+/// Why a file could not be read.
+pub enum Fail {
+    NeedsPassword,
+    WrongPassword,
+    Other(String),
+}
+
+pub enum JobState {
+    Reading,
+    NeedsPassword,
+    WrongPassword,
+    Failed(String),
+    Done {
+        bank: Bank,
+        rows: usize,
+        added: usize,
+        skipped: usize,
+    },
+}
+
+pub struct Job {
+    pub id: u64,
+    pub path: PathBuf,
+    /// Held only until the file is read. It is never stored.
+    pub password: String,
+    pub state: JobState,
+}
+
+struct Parsed {
+    id: u64,
+    result: Result<(Bank, Statement), Fail>,
+}
+
+pub struct App {
+    pub store: Store,
+    pub db_path: String,
+    pub data: Data,
+    pub screen: Screen,
+    /// `None` means all accounts.
+    pub account: Option<i64>,
+    pub include_transfers: bool,
+    pub error: Option<String>,
+    pub jobs: Vec<Job>,
+    next_job: u64,
+    tx: Sender<Parsed>,
+    rx: Receiver<Parsed>,
+    /// Files chosen in the dialog, which runs on its own thread.
+    picked: Arc<Mutex<Vec<PathBuf>>>,
+    /// Dev only: `BAHI_SHOT=file.ppm` saves one frame and exits. `BAHI_SCREEN=1..5` picks the screen.
+    shot: Option<(PathBuf, u32)>,
+    pub overview: overview::State,
+    pub transactions: transactions::State,
+    pub outlook: outlook::State,
+    pub patterns: patterns::State,
+}
+
+impl App {
+    fn new(db_path: String) -> Result<App, String> {
+        if let Some(dir) = std::path::Path::new(&db_path).parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let store = Store::open(&db_path).map_err(|e| e.to_string())?;
+        let data = Data::load(&store)?;
+        let (tx, rx) = channel();
+        let mut screen = if data.accounts.is_empty() {
+            Screen::Accounts
+        } else {
+            Screen::Overview
+        };
+        if let Some(n) = std::env::var("BAHI_SCREEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            screen = Screen::ALL[n.clamp(1, 5) - 1].0;
+        }
+        Ok(App {
+            store,
+            db_path,
+            data,
+            screen,
+            account: None,
+            include_transfers: false,
+            error: None,
+            jobs: Vec::new(),
+            next_job: 1,
+            tx,
+            rx,
+            picked: Default::default(),
+            shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
+            overview: Default::default(),
+            transactions: Default::default(),
+            outlook: Default::default(),
+            patterns: Default::default(),
+        })
+    }
+
+    pub fn options(&self) -> Options {
+        if self.include_transfers {
+            Options { exclude: vec![] }
+        } else {
+            Options::default()
+        }
+    }
+
+    pub fn reload(&mut self) {
+        match Data::load(&self.store) {
+            Ok(d) => self.data = d,
+            Err(e) => self.error = Some(e),
+        }
+        if self
+            .account
+            .is_some_and(|id| !self.data.accounts.iter().any(|a| a.account.id == id))
+        {
+            self.account = None;
+        }
+        self.patterns.unmatched = None;
+        self.transactions.selected = None;
+    }
+
+    /// Read a statement on a worker thread, so a large PDF does not freeze the window.
+    pub fn start_job(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let id = self.next_job;
+        self.next_job += 1;
+        self.jobs.insert(
+            0,
+            Job {
+                id,
+                path: path.clone(),
+                password: String::new(),
+                state: JobState::Reading,
+            },
+        );
+        self.spawn(ctx, id, path, None);
+    }
+
+    pub fn retry_job(&mut self, ctx: &egui::Context, id: u64) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            let (path, pw) = (job.path.clone(), std::mem::take(&mut job.password));
+            job.state = JobState::Reading;
+            self.spawn(ctx, id, path, Some(pw));
+        }
+    }
+
+    fn spawn(&self, ctx: &egui::Context, id: u64, path: PathBuf, password: Option<String>) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Parsed {
+                id,
+                result: read_statement(&path, password.as_deref()),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_jobs(&mut self) {
+        while let Ok(Parsed { id, result }) = self.rx.try_recv() {
+            let Some(pos) = self.jobs.iter().position(|j| j.id == id) else {
+                continue;
+            };
+            let name = self.jobs[pos]
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.jobs[pos].state = match result {
+                Ok((bank, s)) => match self.store.import(bank, &s, &name) {
+                    Ok(i) => {
+                        self.reload();
+                        JobState::Done {
+                            bank,
+                            rows: s.txns.len(),
+                            added: i.added,
+                            skipped: i.skipped,
+                        }
+                    }
+                    Err(e) => JobState::Failed(e.to_string()),
+                },
+                Err(Fail::NeedsPassword) => JobState::NeedsPassword,
+                Err(Fail::WrongPassword) => JobState::WrongPassword,
+                Err(Fail::Other(e)) => JobState::Failed(e),
+            };
+        }
+    }
+
+    pub fn pick_files(&self, ctx: &egui::Context) {
+        let (queue, ctx) = (self.picked.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new()
+                .add_filter("Bank statements", &["pdf", "txt"])
+                .pick_files()
+            {
+                queue.lock().unwrap().extend(files);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn take_picked(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = std::mem::take(&mut *self.picked.lock().unwrap());
+        for f in files {
+            self.start_job(ctx, f);
+        }
+    }
+}
+
+fn read_statement(
+    path: &std::path::Path,
+    password: Option<&str>,
+) -> Result<(Bank, Statement), Fail> {
+    let text = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    {
+        std::fs::read_to_string(path).map_err(|e| Fail::Other(e.to_string()))?
+    } else {
+        pdf::to_text(&path.to_string_lossy(), password).map_err(|e| match e {
+            PdfError::NeedsPassword => Fail::NeedsPassword,
+            PdfError::WrongPassword => Fail::WrongPassword,
+            PdfError::Other(m) => Fail::Other(m),
+        })?
+    };
+    bank::parse_any(&text).map_err(Fail::Other)
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.finish_jobs();
+        self.take_picked(&ctx);
+        self.dev_screenshot(&ctx);
+        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            self.screen = Screen::Accounts;
+            self.start_job(&ctx, f.path().to_path_buf());
+        }
+        ctx.input_mut(|i| {
+            for (screen, _, key) in Screen::ALL {
+                if i.consume_key(egui::Modifiers::COMMAND, key) {
+                    self.screen = screen;
+                }
+            }
+        });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.screen = Screen::Accounts;
+            self.pick_files(&ctx);
+        }
+
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(184.0)
+            .show(ui, |ui| self.nav(ui));
+        egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(e) = self.error.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(e).color(theme::WARN));
+                    if ui.button("Dismiss").clicked() {
+                        self.error = None;
+                    }
+                });
+            }
+            match self.screen {
+                Screen::Overview => overview::show(self, ui),
+                Screen::Transactions => transactions::show(self, ui),
+                Screen::Outlook => outlook::show(self, ui),
+                Screen::Patterns => patterns::show(self, ui),
+                Screen::Accounts => accounts::show(self, ui),
+            }
+        });
+    }
+}
+
+impl App {
+    fn dev_screenshot(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = &mut self.shot else {
+            return;
+        };
+        *frames += 1;
+        if *frames == 10 {
+            let path = path.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |image| {
+                    let mut out =
+                        format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+                    out.extend(image.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]));
+                    let _ = std::fs::write(&path, out);
+                    std::process::exit(0);
+                }),
+            ));
+        }
+        ctx.request_repaint();
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.heading(RichText::new("Bahi").color(theme::EMBER));
+        ui.add_space(10.0);
+        for (screen, name, _) in Screen::ALL {
+            let selected = self.screen == screen;
+            let label = if selected {
+                RichText::new(name).color(theme::EMBER)
+            } else {
+                RichText::new(name)
+            };
+            let r = ui.add_sized(
+                vec2(ui.available_width(), 28.0),
+                egui::Button::new(label)
+                    .selected(selected)
+                    .fill(if selected {
+                        theme::ACTIVE
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    }),
+            );
+            if r.clicked() {
+                self.screen = screen;
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            ui.label(theme::muted("Stays on this computer").size(12.0));
+            ui.label(theme::muted("Ctrl+1 to 5 switch screen, Ctrl+O imports").size(12.0));
+        });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if self.screen != Screen::Accounts {
+                let current = self.account.and_then(|id| self.data.accounts.iter().find(|a| a.account.id == id)).map_or("All accounts".to_string(), |a| data::account_name(&a.account));
+                egui::ComboBox::from_id_salt("account_filter").selected_text(current).width(240.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.account, None, "All accounts");
+                    for a in &self.data.accounts {
+                        ui.selectable_value(&mut self.account, Some(a.account.id), data::account_name(&a.account));
+                    }
+                });
+                ui.checkbox(&mut self.include_transfers, "Count transfers")
+                    .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(d) = self.data.as_of {
+                    ui.label(theme::muted(format!("Statements run to {}", d.format("%d %b %Y"))));
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn db_path() -> String {
+    if let Ok(p) = std::env::var("BAHI_DB") {
+        return p;
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("bahi/bahi.db").to_string_lossy().into_owned()
+}
+
+fn main() -> eframe::Result {
+    let app = App::new(db_path());
+    eframe::run_native(
+        "Bahi",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1280.0, 820.0])
+                .with_min_inner_size([960.0, 600.0])
+                .with_title("Bahi"),
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            theme::fonts(&cc.egui_ctx);
+            theme::style(&cc.egui_ctx);
+            app.map(|a| Box::new(a) as _).map_err(Into::into)
+        }),
+    )
+}

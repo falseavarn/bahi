@@ -1,0 +1,15 @@
+[package]
+name = "bahi-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bahi"
+path = "src/main.rs"
+
+[dependencies]
+bahi-core = { path = "../bahi-core" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+eframe = "0.38.0"
+egui_extras = "0.38.0"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
