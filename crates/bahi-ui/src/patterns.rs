@@ -120,38 +120,37 @@ fn form(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(theme::muted("Merchant"));
             ui.add(
-                egui::TextEdit::singleline(&mut s.merchant)
-                    .hint_text("Landlord")
-                    .desired_width(280.0),
+                fastframe_ui::Input::new(&mut s.merchant)
+                    .placeholder("Landlord")
+                    .width(280.0),
             );
             ui.end_row();
             ui.label(theme::muted("Category"));
             ui.add(
-                egui::TextEdit::singleline(&mut s.category)
-                    .hint_text("Rent")
-                    .desired_width(280.0),
+                fastframe_ui::Input::new(&mut s.category)
+                    .placeholder("Rent")
+                    .width(280.0),
             );
             ui.end_row();
             ui.label(theme::muted("Regex"));
             ui.add(
-                egui::TextEdit::singleline(&mut s.regex)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("JANESMITH")
-                    .desired_width(280.0),
+                fastframe_ui::Input::new(&mut s.regex)
+                    .placeholder("JANESMITH")
+                    .width(280.0),
             );
             ui.end_row();
             ui.label(theme::muted("Also tag with"));
             ui.add(
-                egui::TextEdit::singleline(&mut s.tags)
-                    .hint_text("team lunch, office (optional, comma separated)")
-                    .desired_width(280.0),
+                fastframe_ui::Input::new(&mut s.tags)
+                    .placeholder("team lunch, office (optional, comma separated)")
+                    .width(280.0),
             );
             ui.end_row();
             ui.label(theme::muted("Try it on"));
             ui.add(
-                egui::TextEdit::singleline(&mut s.sample)
-                    .hint_text("Paste a narration")
-                    .desired_width(280.0),
+                fastframe_ui::Input::new(&mut s.sample)
+                    .placeholder("Paste a narration")
+                    .width(280.0),
             );
             ui.end_row();
         });
@@ -310,15 +309,14 @@ fn tag_rules(app: &mut App, ui: &mut egui::Ui) {
     let mut add = false;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut s.tag_name)
-                .hint_text("Tag")
-                .desired_width(130.0),
+            fastframe_ui::Input::new(&mut s.tag_name)
+                .placeholder("Tag")
+                .width(130.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut s.tag_regex)
-                .font(egui::TextStyle::Monospace)
-                .hint_text("Regex, like SWIGGY")
-                .desired_width(180.0),
+            fastframe_ui::Input::new(&mut s.tag_regex)
+                .placeholder("Regex, like SWIGGY")
+                .width(180.0),
         );
         let ready = !s.tag_name.trim().is_empty() && !s.tag_regex.is_empty();
         add = ui
@@ -418,36 +416,32 @@ fn not_matched(app: &mut App, ui: &mut egui::Ui) {
                 );
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut merchant)
-                            .hint_text("Merchant")
-                            .desired_width(130.0),
+                        fastframe_ui::Input::new(&mut merchant)
+                            .placeholder("Merchant")
+                            .width(130.0),
                     );
-                    let shown = match p.category.as_deref() {
-                        None => "Category".to_string(),
-                        Some(NEW) => NEW.to_string(),
-                        Some(c) => c.to_string(),
-                    };
-                    egui::ComboBox::from_id_salt(("prompt_cat", &u.suggestion))
-                        .selected_text(shown)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut p.category, Some(NEW.to_string()), NEW);
-                            for c in &cats {
-                                ui.selectable_value(&mut p.category, Some(c.clone()), c);
-                            }
-                        });
+                    let mut items = vec![(NEW.to_string(), NEW.to_string())];
+                    items.extend(cats.iter().map(|c| (c.clone(), c.clone())));
+                    theme::dropdown(
+                        ui,
+                        ("prompt_cat", &u.suggestion),
+                        &mut p.category,
+                        "Category",
+                        150.0,
+                        items,
+                    );
                 });
                 if p.category.as_deref() == Some(NEW) {
                     ui.add(
-                        egui::TextEdit::singleline(&mut p.new_category)
-                            .hint_text("Name of the new category")
-                            .desired_width(290.0),
+                        fastframe_ui::Input::new(&mut p.new_category)
+                            .placeholder("Name of the new category")
+                            .width(290.0),
                     );
                 }
                 ui.add(
-                    egui::TextEdit::singleline(&mut p.tags)
-                        .hint_text("Tags (optional, comma separated)")
-                        .desired_width(290.0),
+                    fastframe_ui::Input::new(&mut p.tags)
+                        .placeholder("Tags (optional, comma separated)")
+                        .width(290.0),
                 );
                 let category = match p.category.as_deref() {
                     Some(NEW) => p.new_category.trim().to_string(),
@@ -467,10 +461,10 @@ fn not_matched(app: &mut App, ui: &mut egui::Ui) {
                             p.tags.clone(),
                         ));
                     }
-                    if ui.button("Edit regex").clicked() {
+                    if ui.add(fastframe_ui::Button::new("Edit regex")).clicked() {
                         edit = Some(u.clone());
                     }
-                    if ui.button("Skip").clicked() {
+                    if ui.add(fastframe_ui::Button::new("Skip")).clicked() {
                         skip = Some(u.suggestion.clone());
                     }
                 });
@@ -478,7 +472,7 @@ fn not_matched(app: &mut App, ui: &mut egui::Ui) {
         p.merchant = Some(merchant);
         ui.add_space(4.0);
     }
-    if list.len() > app.patterns.shown && ui.button("Show more").clicked() {
+    if list.len() > app.patterns.shown && ui.add(fastframe_ui::Button::new("Show more")).clicked() {
         app.patterns.shown += 8;
     }
     if let Some(u) = edit {
@@ -586,14 +580,17 @@ fn color_menu(
         }
         if let Some((_, c)) = entry {
             egui::color_picker::color_picker_color32(ui, c, egui::color_picker::Alpha::Opaque);
-            if ui.button("Use this color").clicked() {
+            if ui
+                .add(fastframe_ui::Button::new("Use this color"))
+                .clicked()
+            {
                 let hex = bahi_core::tags::hex((c.r(), c.g(), c.b()));
                 *action = Some(ColorAction::Set(tag.to_string(), hex));
                 ui.close();
             }
         }
     });
-    if current.is_some() && ui.button("Remove color").clicked() {
+    if current.is_some() && ui.add(fastframe_ui::Button::new("Remove color")).clicked() {
         *action = Some(ColorAction::Clear(tag.to_string()));
         ui.close();
     }

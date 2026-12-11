@@ -190,24 +190,16 @@ impl App {
                 crate::data::account_name(&a.account)
             });
         let mut open = true;
-        egui::Window::new("Export and backup")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(420.0)
-            .show(ctx, |ui| {
+        fastframe_ui::Dialog::new("export")
+            .title("Export and backup")
+            .width(460.0)
+            .centered()
+            .show(ctx, &mut open, |ui| {
                 theme::section(ui, "Reports");
                 ui.horizontal(|ui| {
                     ui.label("Period");
-                    egui::ComboBox::from_id_salt("export_period")
-                        .selected_text(self.export.year.map_or("All time".into(), |y| y.to_string()))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.export.year, None, "All time");
-                            for y in &years {
-                                ui.selectable_value(&mut self.export.year, Some(*y), y.to_string());
-                            }
-                        });
+                    let items: Vec<_> = years.iter().map(|y| (*y, y.to_string())).collect();
+                    theme::dropdown(ui, "export_period", &mut self.export.year, "All time", 140.0, items);
                 });
                 ui.label(theme::muted(format!(
                     "Covers {scope}. Transfers are {}. Change the account or \"Count transfers\" in the top bar.",
@@ -222,7 +214,7 @@ impl App {
                         (Kind::Csv, "Expenses as CSV", "One row per expense, for a spreadsheet."),
                         (Kind::Data, "Data as TOML", "Accounts, patterns and every row, with merchant and category."),
                     ] {
-                        if ui.button(text).on_hover_text(hint).clicked() {
+                        if ui.add(fastframe_ui::Button::new(text)).on_hover_text(hint).clicked() {
                             self.save(ctx, kind);
                         }
                         ui.label(theme::muted(hint));
@@ -236,10 +228,10 @@ impl App {
                 ));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!empty, egui::Button::new("Create backup")).clicked() {
+                    if ui.add_enabled(!empty, fastframe_ui::Button::new("Create backup")).clicked() {
                         self.save(ctx, Kind::Backup);
                     }
-                    if ui.button("Restore from backup").clicked() {
+                    if ui.add(fastframe_ui::Button::new("Restore from backup")).clicked() {
                         self.pick_restore(ctx);
                     }
                 });
