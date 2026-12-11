@@ -10,8 +10,11 @@ pub struct Pattern {
     /// 0 for a built-in pattern.
     pub id: i64,
     pub merchant: String,
+    /// Empty for a pattern that only adds tags. Such a pattern does not categorize.
     pub category: String,
     pub regex: String,
+    /// Came with the app. Changing it makes it the user's.
+    pub builtin: bool,
 }
 
 const SEED: &str = include_str!("seed_patterns.tsv");
@@ -28,6 +31,7 @@ pub fn seed() -> Vec<Pattern> {
                 merchant: merchant.into(),
                 category: category.into(),
                 regex: regex.into(),
+                builtin: true,
             }
         })
         .collect()
@@ -125,7 +129,18 @@ pub struct Categorizer {
 impl Categorizer {
     /// User patterns come first, then the built-in ones. The first match wins.
     pub fn new(user: &[Pattern]) -> Result<Categorizer, String> {
-        let patterns: Vec<Pattern> = user.iter().cloned().chain(seed()).collect();
+        let all: Vec<Pattern> = user.iter().cloned().chain(seed()).collect();
+        Self::from_all(&all)
+    }
+
+    /// Every pattern, in the order given: the first match wins. A pattern with no category
+    /// is left out, because it only adds tags.
+    pub fn from_all(all: &[Pattern]) -> Result<Categorizer, String> {
+        let patterns: Vec<Pattern> = all
+            .iter()
+            .filter(|p| !p.category.is_empty())
+            .cloned()
+            .collect();
         let set = RegexSet::new(patterns.iter().map(|p| format!("(?i){}", p.regex)))
             .map_err(|e| e.to_string())?;
         Ok(Categorizer { patterns, set })
@@ -254,6 +269,7 @@ mod tests {
             merchant: "My landlord".into(),
             category: "Rent".into(),
             regex: "JANESMITH".into(),
+            builtin: false,
         };
         let c = Categorizer::new(&[mine]).unwrap();
         assert_eq!(

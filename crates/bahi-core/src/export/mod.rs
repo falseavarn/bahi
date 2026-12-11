@@ -14,7 +14,7 @@ pub mod pdf;
 
 use crate::{
     Txn,
-    backup::{AccountData, Backup, PatternData, Summary as DataSummary, TagRuleData, TxnData},
+    backup::{AccountData, Backup, PatternData, Summary as DataSummary, TxnData},
     patterns::Pattern,
     reports::{
         self, BalanceProjection, Bucket, MonthPace, Options, Period, Recurring, Row, Total,
@@ -100,7 +100,11 @@ impl Tx {
 pub struct Input<'a> {
     pub accounts: &'a [Account],
     pub txs: &'a [Tx],
-    pub user_patterns: &'a [Pattern],
+    /// Every pattern, built-in too.
+    pub patterns: &'a [Pattern],
+    /// Tags each pattern adds, by pattern id.
+    pub pattern_tags: &'a std::collections::HashMap<i64, Vec<String>>,
+    pub categories: &'a [String],
     pub tag_rules: &'a [crate::tags::TagRule],
     /// Tag to "#RRGGBB".
     pub tag_colors: &'a std::collections::HashMap<String, String>,
@@ -531,21 +535,15 @@ pub fn data_toml(i: &Input) -> Result<String, String> {
                 .collect(),
         });
     }
-    b.tag_rules = i
-        .tag_rules
-        .iter()
-        .map(|r| TagRuleData {
-            tag: r.tag.clone(),
-            regex: r.regex.clone(),
-        })
-        .collect();
+    b.categories = i.categories.to_vec();
     b.patterns = i
-        .user_patterns
+        .patterns
         .iter()
         .map(|p| PatternData {
             merchant: p.merchant.clone(),
             category: p.category.clone(),
             regex: p.regex.clone(),
+            tags: i.pattern_tags.get(&p.id).cloned().unwrap_or_default(),
         })
         .collect();
     b.summary = Some(DataSummary {
@@ -664,7 +662,9 @@ pub(crate) mod testdata {
         Report::build(&Input {
             accounts: &a,
             txs: &t,
-            user_patterns: &[],
+            patterns: &[],
+            pattern_tags: &Default::default(),
+            categories: &[],
             tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],
@@ -709,7 +709,9 @@ mod tests {
         let one = Report::build(&Input {
             accounts: &a,
             txs: &t,
-            user_patterns: &[],
+            patterns: &[],
+            pattern_tags: &Default::default(),
+            categories: &[],
             tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec![],
@@ -729,7 +731,9 @@ mod tests {
         let r = Report::build(&Input {
             accounts: &[],
             txs: &[],
-            user_patterns: &[],
+            patterns: &[],
+            pattern_tags: &Default::default(),
+            categories: &[],
             tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec![],
@@ -747,7 +751,9 @@ mod tests {
         let text = data_toml(&Input {
             accounts: &a,
             txs: &t,
-            user_patterns: &[],
+            patterns: &[],
+            pattern_tags: &Default::default(),
+            categories: &[],
             tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],

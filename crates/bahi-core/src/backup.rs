@@ -25,9 +25,14 @@ pub struct Backup {
     pub summary: Option<Summary>,
     #[serde(default)]
     pub accounts: Vec<AccountData>,
+    /// Every category, so an empty one survives a restore.
+    #[serde(default)]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub patterns: Vec<PatternData>,
-    #[serde(default)]
+    /// Older backups only: a tag with a regex of its own. A restore turns each into a tag on a
+    /// pattern. A new backup never writes this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tag_rules: Vec<TagRuleData>,
     #[serde(default)]
     pub tag_colors: Vec<TagColorData>,
@@ -83,8 +88,13 @@ pub struct TxnData {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PatternData {
     pub merchant: String,
+    /// Empty for a pattern that only adds tags.
+    #[serde(default)]
     pub category: String,
     pub regex: String,
+    /// Tags the pattern adds to the rows it matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +119,7 @@ pub struct Restored {
     pub tag_rules_added: usize,
     pub tags_added: usize,
     pub tag_colors_added: usize,
+    pub categories_added: usize,
 }
 
 impl Backup {
@@ -119,6 +130,7 @@ impl Backup {
             created: created.to_string(),
             summary: None,
             accounts: vec![],
+            categories: vec![],
             patterns: vec![],
             tag_rules: vec![],
             tag_colors: vec![],
@@ -175,23 +187,22 @@ impl Store {
                 transactions,
             });
         }
+        let links = self.pattern_tags().map_err(e)?;
+        b.categories = self
+            .categories()
+            .map_err(e)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         b.patterns = self
             .patterns()
             .map_err(e)?
             .into_iter()
             .map(|p| PatternData {
+                tags: links.get(&p.id).cloned().unwrap_or_default(),
                 merchant: p.merchant,
                 category: p.category,
                 regex: p.regex,
-            })
-            .collect();
-        b.tag_rules = self
-            .tag_rules()
-            .map_err(e)?
-            .into_iter()
-            .map(|r| TagRuleData {
-                tag: r.tag,
-                regex: r.regex,
             })
             .collect();
         let mut colors: Vec<TagColorData> = self
@@ -203,6 +214,27 @@ impl Store {
         colors.sort_by(|a, b| a.tag.cmp(&b.tag));
         b.tag_colors = colors;
         Ok(b)
+    }
+
+    /// Add `tags` to the tags a pattern already has. Returns how many were new.
+    fn link_tags(
+        &self,
+        id: i64,
+        tags: &[String],
+        links: &mut std::collections::HashMap<i64, Vec<String>>,
+    ) -> Result<usize, String> {
+        let have = links.entry(id).or_default();
+        let new: Vec<String> = tags
+            .iter()
+            .filter_map(|t| crate::tags::normalize(t))
+            .filter(|t| !have.contains(t))
+            .collect();
+        if new.is_empty() {
+            return Ok(0);
+        }
+        have.extend(new.iter().cloned());
+        self.set_pattern_tags(id, have)?;
+        Ok(new.len())
     }
 
     /// Add what the backup holds. Rows and patterns already stored are skipped. A label is set
@@ -231,6 +263,10 @@ impl Store {
         for p in &b.patterns {
             crate::patterns::validate(&p.regex)
                 .map_err(|m| format!("bad pattern \"{}\": {m}", p.merchant))?;
+            for t in &p.tags {
+                crate::tags::normalize(t)
+                    .ok_or_else(|| format!("bad tag \"{t}\" in the backup"))?;
+            }
         }
 
         for a in &b.accounts {
@@ -318,24 +354,48 @@ impl Store {
                 }
             }
         }
-        let have = self.patterns().map_err(e)?;
-        for p in &b.patterns {
-            let dup = have.iter().any(|h| {
-                h.merchant == p.merchant && h.category == p.category && h.regex == p.regex
-            });
-            if !dup {
-                self.add_pattern(&p.merchant, &p.category, &p.regex)
-                    .map_err(|e| format!("{e:?}"))?;
-                out.patterns_added += 1;
+        for name in &b.categories {
+            if !name.trim().is_empty() && self.add_category(name).is_ok() {
+                out.categories_added += 1;
             }
         }
-        let have = self.tag_rules().map_err(e)?;
+        let mut have = self.patterns().map_err(e)?;
+        let mut links = self.pattern_tags().map_err(e)?;
+        for p in &b.patterns {
+            let found = have
+                .iter()
+                .find(|h| {
+                    h.merchant == p.merchant && h.category == p.category && h.regex == p.regex
+                })
+                .map(|h| h.id);
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    let id = self
+                        .add_pattern(&p.merchant, &p.category, &p.regex)
+                        .map_err(|e| format!("{e:?}"))?;
+                    out.patterns_added += 1;
+                    have = self.patterns().map_err(e)?;
+                    id
+                }
+            };
+            out.tag_rules_added += self.link_tags(id, &p.tags, &mut links)?;
+        }
+        // Older backups: a tag with its own regex becomes a tag on a pattern.
         for r in &b.tag_rules {
-            let tag = crate::tags::normalize(&r.tag).unwrap_or_default();
-            if !have.iter().any(|h| h.tag == tag && h.regex == r.regex) {
-                self.add_tag_rule(&tag, &r.regex)?;
-                out.tag_rules_added += 1;
-            }
+            let found = have.iter().find(|h| h.regex == r.regex).map(|h| h.id);
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    let id = self
+                        .add_pattern(&r.tag, "", &r.regex)
+                        .map_err(|e| format!("{e:?}"))?;
+                    out.patterns_added += 1;
+                    have = self.patterns().map_err(e)?;
+                    id
+                }
+            };
+            out.tag_rules_added += self.link_tags(id, std::slice::from_ref(&r.tag), &mut links)?;
         }
         Ok(out)
     }
@@ -376,7 +436,9 @@ mod tests {
         let id = s.accounts().unwrap()[0].id;
         s.set_label(id, "Salary").unwrap();
         s.add_pattern("Mine", "Fun", "MINE\\d+").unwrap();
-        s.add_tag_rule("Team Lunch", "SWIGGY").unwrap();
+        let lunch = s.add_pattern("Lunch", "", "LUNCHSPOT").unwrap();
+        s.set_pattern_tags(lunch, &["Team Lunch".to_string()])
+            .unwrap();
         s.set_tag_color("Team Lunch", "#f4623a").unwrap();
         let ids = s.txns_with_ids(id).unwrap();
         // Tag the second of the two identical rows, to prove the repeat counter is honoured.
@@ -393,7 +455,7 @@ mod tests {
         let r = fresh.restore(&b).unwrap();
         assert_eq!(
             (r.accounts, r.added, r.skipped, r.patterns_added),
-            (1, 5, 0, 1)
+            (1, 5, 0, 2)
         );
         let again = fresh.backup(d(9)).unwrap();
         assert_eq!(again, b);

@@ -12,14 +12,21 @@ fn main() -> Result<(), String> {
     let (db, out) = (&args[1], &args[2]);
     let store = Store::open(db).map_err(|e| e.to_string())?;
     let user = store.patterns().map_err(|e| e.to_string())?;
-    let cat = Categorizer::new(&user)?;
+    let cat = Categorizer::from_all(&user)?;
     let tag_rules = store.tag_rules().map_err(|e| e.to_string())?;
     let (txs, _) = export::collect(&store, &cat, &bahi_core::tags::TagRules::new(&tag_rules)?)?;
     let accounts = store.accounts().map_err(|e| e.to_string())?;
     let input = Input {
         accounts: &accounts,
         txs: &txs,
-        user_patterns: &user,
+        patterns: &user,
+        pattern_tags: &store.pattern_tags().map_err(|e| e.to_string())?,
+        categories: &store
+            .categories()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| c.0)
+            .collect::<Vec<_>>(),
         tag_rules: &tag_rules,
         tag_colors: &store.tag_colors().map_err(|e| e.to_string())?,
         exclude: vec!["Transfers".into()],
