@@ -46,12 +46,86 @@ struct Form {
     colors: HashMap<String, String>,
 }
 
+fn scope_now(s: &State) -> String {
+    format!(
+        "{}|{:?}|{}|{}|{}",
+        s.tab as u8, s.selected, s.filter, s.pattern_filter, s.tag_filter
+    )
+}
+
+/// The row the keyboard is on in the open list. Arrow keys move it, E edits, Delete deletes.
+#[derive(Default)]
+struct Nav {
+    cursor: Option<usize>,
+    /// The cursor moved this frame, so scroll to it.
+    moved: bool,
+    /// Tab, category and filters. The cursor resets when this changes.
+    scope: String,
+}
+
+/// Arrow keys move the cursor in a list of `n` rows. E or Enter asks to edit, Delete or Backspace
+/// asks to delete (the confirm dialog still asks). Escape clears the cursor. Off while a text
+/// field has focus or a dialog is open. Returns (is_delete, row).
+fn nav_keys(ui: &egui::Ui, nav: &mut Nav, n: usize, enabled: bool) -> Option<(bool, usize)> {
+    use egui::Key;
+    if nav.cursor.is_some_and(|c| c >= n) {
+        nav.cursor = None;
+    }
+    if !enabled || n == 0 {
+        return None;
+    }
+    let mut out = None;
+    ui.input_mut(|i| {
+        let none = egui::Modifiers::NONE;
+        if i.consume_key(none, Key::ArrowDown) {
+            nav.cursor = Some(nav.cursor.map_or(0, |c| (c + 1).min(n - 1)));
+            nav.moved = true;
+        }
+        if i.consume_key(none, Key::ArrowUp) {
+            nav.cursor = Some(nav.cursor.map_or(0, |c| c.saturating_sub(1)));
+            nav.moved = true;
+        }
+        if i.consume_key(none, Key::Escape) {
+            nav.cursor = None;
+        }
+        if let Some(c) = nav.cursor {
+            if i.consume_key(none, Key::E) || i.consume_key(none, Key::Enter) {
+                out = Some((false, c));
+            } else if i.consume_key(none, Key::Delete) || i.consume_key(none, Key::Backspace) {
+                out = Some((true, c));
+            }
+        }
+    });
+    out
+}
+
+/// Row hover, click and keyboard cursor in one place. True when the actions should show.
+fn row_hot(ui: &mut egui::Ui, nav: &mut Nav, idx: usize, rect: egui::Rect, clicked: bool) -> bool {
+    if clicked {
+        nav.cursor = Some(idx);
+    }
+    let cur = nav.cursor == Some(idx);
+    if cur || ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+    }
+    if cur {
+        if nav.moved {
+            ui.scroll_to_rect(rect, None);
+        }
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 6.0), egui::vec2(3.0, 24.0));
+        ui.painter().rect_filled(bar, 2.0, theme::EMBER);
+    }
+    cur || ui.rect_contains_pointer(rect)
+}
+
 /// The category dialog: new, or rename when `old` is set.
 #[derive(Default)]
 struct CatForm {
     open: bool,
     old: Option<String>,
     name: String,
+    /// Pattern ids to attach to a new category.
+    patterns: Vec<i64>,
 }
 
 /// The tag dialog: new, or edit when `old` is set. `patterns` are pattern ids.
@@ -85,6 +159,10 @@ pub struct State {
     filter: String,
     pattern_filter: String,
     tag_filter: String,
+    nav: Nav,
+    /// Pattern picked in the attach box of the open category. Applied at once.
+    attach: Option<i64>,
+    dev_row: Option<usize>,
     cat_form: CatForm,
     tag_form: TagForm,
     /// Text of the last "restore built-in patterns" answer.
@@ -120,6 +198,11 @@ impl Unmatched {
 }
 
 impl State {
+    /// A dialog is open, so list keys must not fire.
+    fn busy(&self) -> bool {
+        self.form.open || self.cat_form.open || self.tag_form.open || self.confirm.is_some()
+    }
+
     /// Open the dialog from a row. The regex is a guess for the user to edit.
     pub fn start_from(&mut self, narration: &str, merchant: Option<&str>) {
         self.form = Form {
@@ -139,6 +222,7 @@ impl State {
             Some("4") => self.tab = Tab::Unclassified,
             _ => {}
         }
+        self.dev_row = std::env::var("BAHI_ROW").ok().and_then(|v| v.parse().ok());
         match std::env::var("BAHI_NEWPAT").ok().as_deref() {
             Some("cat") => self.cat_form.open = true,
             Some("tag") => self.tag_form.open = true,
@@ -244,6 +328,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             );
         }
     });
+    let scope = scope_now(&app.patterns);
+    if app.patterns.nav.scope != scope {
+        app.patterns.nav = Nav {
+            scope,
+            ..Default::default()
+        };
+    }
+    // Dev only: BAHI_ROW=n puts the keyboard cursor on row n once the list has drawn.
+    if app.patterns.nav.scope == scope_now(&app.patterns)
+        && app.patterns.selected.is_some()
+        && let Some(n) = app.patterns.dev_row.take()
+    {
+        app.patterns.nav.cursor = Some(n);
+    }
     egui::ScrollArea::vertical()
         .id_salt("categories_scroll")
         .auto_shrink([false, false])
@@ -369,6 +467,16 @@ fn categories_view(app: &mut App, ui: &mut egui::Ui) {
                     .width(250.0),
             );
             ui.add_space(6.0);
+            if ui
+                .add(fastframe_ui::Button::new("New category").small())
+                .clicked()
+            {
+                app.patterns.cat_form = CatForm {
+                    open: true,
+                    ..Default::default()
+                };
+            }
+            ui.add_space(6.0);
             let f = app.patterns.filter.to_lowercase();
             for (name, n) in cats.iter().filter(|c| c.0.to_lowercase().contains(&f)) {
                 if category_row(ui, name, *n, *name == selected) {
@@ -394,7 +502,7 @@ fn categories_view(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.label(
             theme::muted(format!(
-                "{tags_only} patterns have no category and only add tags. They are on the Patterns tab."
+                "{tags_only} patterns are in no category. Attach them above, or manage them on the Patterns tab."
             ))
             .size(12.0),
         );
@@ -447,35 +555,57 @@ fn category_row(ui: &mut egui::Ui, name: &str, n: usize, chosen: bool) -> bool {
 
 /// The chosen category: its title and actions, then one quiet row for each pattern.
 fn category_detail(app: &mut App, ui: &mut egui::Ui, cat: &str, n: usize, act: &mut Option<Act>) {
+    // Patterns that are not in this category yet. Picking one attaches it at once.
+    let mut items: Vec<(i64, String)> = app
+        .data
+        .patterns
+        .iter()
+        .filter(|p| p.category != cat)
+        .map(|p| {
+            let from = if p.category.is_empty() {
+                "no category"
+            } else {
+                &p.category
+            };
+            (p.id, format!("{} ({from})", p.merchant))
+        })
+        .collect();
+    items.sort_by_key(|i| i.1.to_lowercase());
     ui.horizontal(|ui| {
         ui.label(RichText::new(cat).size(22.0).strong());
         ui.label(theme::muted(format!(
             "{n} {}",
             if n == 1 { "pattern" } else { "patterns" }
         )));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(theme::primary_button("Add pattern")).clicked() {
-                *act = Some(Act::NewIn(cat.to_string()));
+        ui.add_space(8.0);
+        ui.add(
+            Combobox::new("attach_pattern", &mut app.patterns.attach)
+                .placeholder("Attach a pattern")
+                .width(260.0)
+                .items(items),
+        );
+        ui.menu_button("\u{22EF}", |ui| {
+            if ui.button("Rename category").clicked() {
+                *act = Some(Act::RenameCategory(cat.to_string()));
+                ui.close();
             }
-            ui.menu_button("\u{22EF}", |ui| {
-                if ui.button("Rename category").clicked() {
-                    *act = Some(Act::RenameCategory(cat.to_string()));
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        RichText::new("Delete category")
-                            .color(egui::Color32::from_rgb(0xEF, 0x44, 0x44)),
-                    )
-                    .clicked()
-                {
-                    *act = Some(Act::DeleteCategory(cat.to_string(), n));
-                    ui.close();
-                }
-            });
+            if ui
+                .button(
+                    RichText::new("Delete category")
+                        .color(egui::Color32::from_rgb(0xEF, 0x44, 0x44)),
+                )
+                .clicked()
+            {
+                *act = Some(Act::DeleteCategory(cat.to_string(), n));
+                ui.close();
+            }
         });
     });
-    ui.add_space(8.0);
+    if let Some(id) = app.patterns.attach.take() {
+        *act = Some(Act::Attach(id, cat.to_string()));
+    }
+    ui.label(theme::muted("Up and Down pick a row, Delete detaches it. Create and edit patterns on the Patterns tab.").size(12.0));
+    ui.add_space(6.0);
     let rows: Vec<Pattern> = app
         .data
         .patterns
@@ -486,21 +616,38 @@ fn category_detail(app: &mut App, ui: &mut egui::Ui, cat: &str, n: usize, act: &
     if rows.is_empty() {
         ui.add_space(16.0);
         ui.label(theme::muted(
-            "Empty. Add a pattern to start matching rows into this category.",
+            "Empty. Use Attach a pattern above to put patterns in this category.",
         ));
         return;
     }
     // Quiet header, so each column has a name once instead of once per row.
     pattern_header(ui, false);
-    for p in &rows {
-        pattern_row(ui, p, &app.data, false, act);
+    let mut nav = std::mem::take(&mut app.patterns.nav);
+    let enabled = !ui.ctx().egui_wants_keyboard_input() && !app.patterns.busy();
+    let key = nav_keys(ui, &mut nav, rows.len(), enabled);
+    for (i, p) in rows.iter().enumerate() {
+        pattern_row(ui, p, &app.data, Mode::InCategory, act, &mut nav, i);
+    }
+    nav.moved = false;
+    app.patterns.nav = nav;
+    if let Some((true, i)) = key {
+        *act = Some(Act::Detach(rows[i].clone()));
     }
 }
 
+/// Shown above each list that the keyboard can drive.
+const KEY_HINT: &str = "Create, edit and delete patterns here. Up and Down pick a row, E edits it, Delete removes it, Esc lets go.";
 const PAT_LABEL: f32 = 210.0;
 const PAT_CAT: f32 = 140.0;
 const PAT_TAGS: f32 = 200.0;
 const PAT_ACTIONS: f32 = 110.0;
+
+/// Where a pattern row is shown: the Patterns tab manages patterns, a category pane only attaches and detaches them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    All,
+    InCategory,
+}
 
 /// The column rects of a pattern row: label, category (zero wide when `cat` is false), regex, tags, actions.
 fn pattern_cols(rect: egui::Rect, cat: bool) -> [egui::Rect; 5] {
@@ -544,18 +691,23 @@ fn pattern_header(ui: &mut egui::Ui, cat: bool) {
     }
 }
 
-/// A pattern: label, regex, tags. Edit and Delete show only while the pointer is on the row.
-fn pattern_row(ui: &mut egui::Ui, p: &Pattern, data: &Data, cat: bool, act: &mut Option<Act>) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
-    let hot = ui.rect_contains_pointer(rect);
-    if hot {
-        ui.painter().rect_filled(rect, 6.0, theme::RAISED);
-    }
-    let [label, category, regex, tags, actions] = pattern_cols(rect, cat);
-    if cat {
+/// A pattern: label, regex, tags. Edit and Delete show while the pointer or the keyboard cursor is on the row.
+fn pattern_row(
+    ui: &mut egui::Ui,
+    p: &Pattern,
+    data: &Data,
+    mode: Mode,
+    act: &mut Option<Act>,
+    nav: &mut Nav,
+    idx: usize,
+) {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    let hot = row_hot(ui, nav, idx, rect, resp.clicked());
+    let [label, category, regex, tags, actions] = pattern_cols(rect, mode == Mode::All);
+    if mode == Mode::All {
         let text = if p.category.is_empty() {
-            "Tags only"
+            "No category"
         } else {
             &p.category
         };
@@ -586,17 +738,23 @@ fn pattern_row(ui: &mut egui::Ui, p: &Pattern, data: &Data, cat: bool, act: &mut
                 .max_rect(actions)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        if a.add(
-            fastframe_ui::Button::new("Delete")
-                .small()
-                .tint(fastframe_ui::Tint::Danger),
-        )
-        .clicked()
-        {
-            *act = Some(Act::DeletePattern(p.clone()));
-        }
-        if a.add(fastframe_ui::Button::new("Edit").small()).clicked() {
-            *act = Some(Act::Edit(p.clone()));
+        if mode == Mode::InCategory {
+            if a.add(fastframe_ui::Button::new("Detach").small()).clicked() {
+                *act = Some(Act::Detach(p.clone()));
+            }
+        } else {
+            if a.add(
+                fastframe_ui::Button::new("Delete")
+                    .small()
+                    .tint(fastframe_ui::Tint::Danger),
+            )
+            .clicked()
+            {
+                *act = Some(Act::DeletePattern(p.clone()));
+            }
+            if a.add(fastframe_ui::Button::new("Edit").small()).clicked() {
+                *act = Some(Act::Edit(p.clone()));
+            }
         }
     }
 }
@@ -605,7 +763,8 @@ fn pattern_row(ui: &mut egui::Ui, p: &Pattern, data: &Data, cat: bool, act: &mut
 enum Act {
     Edit(Pattern),
     DeletePattern(Pattern),
-    NewIn(String),
+    Attach(i64, String),
+    Detach(Pattern),
     RenameCategory(String),
     DeleteCategory(String, usize),
 }
@@ -622,18 +781,24 @@ fn do_act(app: &mut App, act: Option<Act>) {
                 label: p.merchant,
             })
         }
-        Act::NewIn(c) => {
-            app.patterns.form = Form {
-                open: true,
-                category: Some(c),
-                ..Default::default()
+        Act::Attach(id, cat) => {
+            if let Err(e) = app.store.set_pattern_category(id, &cat) {
+                app.error = Some(e.to_string());
             }
+            app.reload();
+        }
+        Act::Detach(p) => {
+            if let Err(e) = app.store.set_pattern_category(p.id, "") {
+                app.error = Some(e.to_string());
+            }
+            app.reload();
         }
         Act::RenameCategory(c) => {
             app.patterns.cat_form = CatForm {
                 open: true,
                 name: c.clone(),
                 old: Some(c),
+                patterns: vec![],
             }
         }
         Act::DeleteCategory(name, patterns) => {
@@ -667,7 +832,8 @@ fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
             ui.label(theme::muted(n).size(12.0));
         }
     });
-    ui.add_space(8.0);
+    ui.label(theme::muted(KEY_HINT).size(12.0));
+    ui.add_space(6.0);
     let f = app.patterns.pattern_filter.to_lowercase();
     let mut rows: Vec<Pattern> = app
         .data
@@ -684,8 +850,20 @@ fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
     rows.sort_by_key(|p| p.merchant.to_lowercase());
     pattern_header(ui, true);
     let mut act = None;
-    for p in &rows {
-        pattern_row(ui, p, &app.data, true, &mut act);
+    let mut nav = std::mem::take(&mut app.patterns.nav);
+    let enabled = !ui.ctx().egui_wants_keyboard_input() && !app.patterns.busy();
+    let key = nav_keys(ui, &mut nav, rows.len(), enabled);
+    for (i, p) in rows.iter().enumerate() {
+        pattern_row(ui, p, &app.data, Mode::All, &mut act, &mut nav, i);
+    }
+    nav.moved = false;
+    app.patterns.nav = nav;
+    if let Some((del, i)) = key {
+        act = Some(if del {
+            Act::DeletePattern(rows[i].clone())
+        } else {
+            Act::Edit(rows[i].clone())
+        });
     }
     if rows.is_empty() {
         ui.label(theme::muted("No pattern matches the filter."));
@@ -903,17 +1081,40 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
     if !app.patterns.cat_form.open {
         return;
     }
+    let mut items: Vec<(i64, String)> = app
+        .data
+        .patterns
+        .iter()
+        .map(|p| {
+            let from = if p.category.is_empty() {
+                "no category"
+            } else {
+                &p.category
+            };
+            (p.id, format!("{} ({from})", p.merchant))
+        })
+        .collect();
+    items.sort_by_key(|i| i.1.to_lowercase());
     let mut open = true;
     let mut submit = false;
     let f = &mut app.patterns.cat_form;
     let renaming = f.old.is_some();
     Dialog::new("category_dialog")
         .title(if renaming { "Rename category" } else { "New category" })
-        .description("A category can be empty. Add patterns to it from its card or from the New pattern dialog.")
-        .width(380.0)
+        .description("A category can be empty. A pattern is in one category, so attaching a pattern here takes it out of its old one.")
+        .width(420.0)
         .centered()
         .show(ctx, &mut open, |ui| {
-            ui.add(fastframe_ui::Input::new(&mut f.name).placeholder("Category name").width(330.0));
+            ui.add(fastframe_ui::Input::new(&mut f.name).placeholder("Category name").width(370.0));
+            if !renaming {
+                ui.add_space(6.0);
+                ui.add(
+                    Combobox::multiple("cat_form_patterns", &mut f.patterns)
+                        .placeholder("Patterns to attach (optional)")
+                        .width(370.0)
+                        .items(items),
+                );
+            }
             ui.add_space(6.0);
             if ui
                 .add_enabled(!f.name.trim().is_empty(), theme::primary_button(if renaming { "Rename" } else { "Add category" }))
@@ -924,12 +1125,21 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
         });
     if submit {
         let f = &app.patterns.cat_form;
+        let store = &app.store;
         let result = match &f.old {
-            Some(old) => app.store.rename_category(old, &f.name),
-            None => app.store.add_category(&f.name),
+            Some(old) => store.rename_category(old, &f.name),
+            None => store.add_category(&f.name).and_then(|()| {
+                for id in &f.patterns {
+                    store
+                        .set_pattern_category(*id, &f.name)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }),
         };
         match result {
             Ok(()) => {
+                app.patterns.selected = Some(f.name.trim().to_string());
                 app.patterns.cat_form = CatForm::default();
                 app.reload();
             }
@@ -1043,7 +1253,7 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
             .width(320.0),
     );
     ui.label(
-        theme::muted("A tag goes on rows by hand, or by a pattern that lists it. Click a dot to change its color.")
+        theme::muted("A tag goes on rows by hand, or by a pattern that lists it. Click a dot to change its color. Up and Down pick a row, E edits it, Delete removes it.")
             .size(12.0),
     );
     ui.add_space(6.0);
@@ -1058,13 +1268,19 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
     let mut action = None;
     let mut edit: Option<String> = None;
     let mut delete: Option<String> = None;
-    for (tag, n) in &tags {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
-        let hot = ui.rect_contains_pointer(rect);
-        if hot {
-            ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+    let mut nav = std::mem::take(&mut app.patterns.nav);
+    let enabled = !ui.ctx().egui_wants_keyboard_input() && !app.patterns.busy();
+    if let Some((del, i)) = nav_keys(ui, &mut nav, tags.len(), enabled) {
+        if del {
+            delete = Some(tags[i].0.clone());
+        } else {
+            edit = Some(tags[i].0.clone());
         }
+    }
+    for (idx, (tag, n)) in tags.iter().enumerate() {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+        let hot = row_hot(ui, &mut nav, idx, rect, resp.clicked());
         let pats = app.store.patterns_of_tag(tag).unwrap_or_default();
         let r = |x: f32, w: f32| {
             egui::Rect::from_min_size(
@@ -1120,6 +1336,8 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
             };
         }
     }
+    nav.moved = false;
+    app.patterns.nav = nav;
     if let Some(name) = delete {
         app.patterns.confirm = Some(Pending::Tag { name });
     }

@@ -323,6 +323,17 @@ impl Store {
         self.keep_category(category).map_err(PatternError::Db)
     }
 
+    /// Put a pattern in a category, or in none with an empty name. This moves it out of its old
+    /// category. A built-in pattern that moves becomes the user's.
+    pub fn set_pattern_category(&self, id: i64, category: &str) -> Result<()> {
+        let category = category.trim();
+        self.0.execute(
+            "UPDATE patterns SET category = ?2, builtin = 0 WHERE id = ?1",
+            params![id, category],
+        )?;
+        self.keep_category(category)
+    }
+
     /// Its tag links go with it.
     pub fn delete_pattern(&self, id: i64) -> Result<()> {
         self.0.execute("DELETE FROM patterns WHERE id = ?1", [id])?;
@@ -850,6 +861,25 @@ mod tests {
         assert_eq!(count("Pets"), Some(0));
         st.add_pattern("Vet", "Pets", "VETCLINIC").unwrap();
         assert_eq!(count("Pets"), Some(1));
+        let vet = st
+            .patterns()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.regex == "VETCLINIC")
+            .unwrap()
+            .id;
+        let other = st.add_pattern("Pound", "Food", "POUNDX").unwrap();
+        st.set_pattern_category(other, "Pets").unwrap();
+        assert_eq!(count("Pets"), Some(2));
+        st.set_pattern_category(other, "").unwrap();
+        assert_eq!(count("Pets"), Some(1));
+        assert!(
+            st.patterns()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == other && p.category.is_empty())
+        );
+        let _ = vet;
         st.rename_category("Pets", "Animals").unwrap();
         assert_eq!((count("Pets"), count("Animals")), (None, Some(1)));
         assert!(

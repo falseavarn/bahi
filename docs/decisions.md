@@ -189,4 +189,10 @@ Limit: not yet clicked through by hand: edit and delete confirms, the tag dialog
 
 Reason: the card grid showed about 150 repeated Edit and Delete pairs, ragged columns, and regexes louder than labels. At 2560 px it was five dense columns.
 Decision: a category list on the left and the patterns of one category on the right, one column header, quiet rows, Edit and Delete only on hover, category actions in one menu with Delete last. `theme::masonry` was removed because nothing used it.
-Limit: Edit and Delete appear on hover only, so there is no touch or keyboard path yet.
+Limit: Edit and Delete appear on hover only, so there is no touch path yet. Keyboard path added 2026-12-12 (see `patterns::Nav`): arrow keys move a cursor row with an Ember bar, E or Enter edits, Delete or Backspace asks to delete. Same keys on Categories, Patterns and Tags lists. Not yet checked by pressing keys in a live window.
+
+## 2026-12-12: Categories attach and detach patterns; patterns are managed on the Patterns tab
+
+Reason: the founder wants pattern create, edit and delete only on the Patterns tab, and the Categories tab only to attach or detach patterns, with quick actions. Category actions sit next to the category name.
+Decision: `Store::set_pattern_category` moves a pattern in one step (a built-in that moves becomes the user's). Detach sets the category to none. Detach has no confirm. The Add pattern button and the Edit and Delete actions left the category pane. This narrows the entry "Categories tab becomes master and detail". The Unclassified stack still creates patterns, because it exists to finish a group.
+Limit: not yet checked by clicking Attach or Detach in a live window.
