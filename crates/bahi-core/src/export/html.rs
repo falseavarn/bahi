@@ -220,6 +220,40 @@ fn merchants(block: &Block) -> String {
     s
 }
 
+type Colors = std::collections::HashMap<String, (u8, u8, u8)>;
+
+/// A tag as a small colored chip. A tag with no color shows as plain text.
+fn chip(tag: &str, colors: &Colors) -> String {
+    match colors.get(tag) {
+        Some(c) => format!(
+            "<span class=\"tg\"><i style=\"background:{}\"></i>{}</span>",
+            hex(*c),
+            esc(tag)
+        ),
+        None => format!("<span class=\"tg\">{}</span>", esc(tag)),
+    }
+}
+
+fn tags(block: &Block, colors: &Colors) -> String {
+    if block.tags.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "<h3>Spending by tag</h3><p class=\"quiet\">A row with two tags counts under both, so these rows add up to more than the total.</p><div class=\"scroll\"><table><thead><tr><th>Tag</th><th class=\"n\">Rows</th><th class=\"n\">Spent</th></tr></thead><tbody>",
+    );
+    for t in &block.tags {
+        let _ = write!(
+            s,
+            "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+            chip(&t.name, colors),
+            t.count,
+            fmt::inr(t.spent)
+        );
+    }
+    s.push_str("</tbody></table></div>");
+    s
+}
+
 fn largest(block: &Block) -> String {
     let mut s = String::from("<ol class=\"big\">");
     for l in &block.largest {
@@ -284,9 +318,9 @@ fn figures(b: &Block) -> String {
     )
 }
 
-fn ledger(a: &AccountReport, id: usize) -> String {
+fn ledger(a: &AccountReport, id: usize, colors: &Colors) -> String {
     let mut s = format!(
-        "<div class=\"tools\"><label for=\"q{id}\">Find a transaction</label><input id=\"q{id}\" type=\"search\" placeholder=\"Swiggy, 2026-04, Food…\" data-filter=\"t{id}\"><label class=\"chk\"><input type=\"checkbox\" data-spend=\"t{id}\"> Spending only</label><span class=\"count\" aria-live=\"polite\"></span></div>\
+        "<div class=\"tools\"><label for=\"q{id}\">Find a transaction</label><input id=\"q{id}\" type=\"search\" placeholder=\"Swiggy, 2026-04, Food, team lunch…\" data-filter=\"t{id}\"><label class=\"chk\"><input type=\"checkbox\" data-spend=\"t{id}\"> Spending only</label><span class=\"count\" aria-live=\"polite\"></span></div>\
          <div class=\"scroll\"><table id=\"t{id}\" class=\"ledger\"><thead><tr><th>Date</th><th>Narration</th><th>Category</th><th class=\"n\">Debit</th><th class=\"n\">Credit</th><th class=\"n\">Balance</th></tr></thead><tbody>"
     );
     for l in &a.block.ledger {
@@ -297,17 +331,31 @@ fn ledger(a: &AccountReport, id: usize) -> String {
         };
         let cat = l.category.as_deref().unwrap_or("");
         let merchant = l.merchant.as_deref().unwrap_or("");
+        let tags = l.tags.join(", ");
+        let chips: String = l
+            .tags
+            .iter()
+            .map(|t| chip(t, colors))
+            .collect::<Vec<_>>()
+            .join(" ");
         let _ = write!(
             s,
-            "<tr data-dr=\"{}\" data-s=\"{}\"><td class=\"d\">{}</td><td>{}{}</td><td>{}</td><td class=\"n\">{debit}</td><td class=\"n cr\">{credit}</td><td class=\"n\">{}</td></tr>",
+            "<tr data-dr=\"{}\" data-s=\"{}\"><td class=\"d\">{}</td><td>{}{}{}</td><td>{}</td><td class=\"n\">{debit}</td><td class=\"n cr\">{credit}</td><td class=\"n\">{}</td></tr>",
             u8::from(l.amount < 0),
-            esc(&format!("{} {} {} {}", l.date, l.narration, merchant, cat).to_lowercase()),
+            esc(
+                &format!("{} {} {} {} {}", l.date, l.narration, merchant, cat, tags).to_lowercase()
+            ),
             l.date,
             esc(&l.narration),
             if merchant.is_empty() {
                 String::new()
             } else {
                 format!("<small>{}</small>", esc(merchant))
+            },
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!("<small>{chips}</small>")
             },
             esc(cat),
             fmt::inr(l.balance)
@@ -317,7 +365,7 @@ fn ledger(a: &AccountReport, id: usize) -> String {
     s
 }
 
-fn account_panel(a: &AccountReport, i: usize) -> String {
+fn account_panel(a: &AccountReport, i: usize, colors: &Colors) -> String {
     let period = match (a.from, a.to) {
         (Some(x), Some(y)) => format!("{} to {}", fmt::date(x), fmt::date(y)),
         _ => "No transactions in this period".into(),
@@ -332,6 +380,7 @@ fn account_panel(a: &AccountReport, i: usize) -> String {
          <h3>Habits</h3>{facts}{wk}\
          <h3>Biggest expenses</h3>{lg}\
          <h3>Top merchants</h3>{mer}\
+         {tags}\
          <h3>All transactions</h3>{led}\
          </section>",
         name = esc(&a.name),
@@ -348,7 +397,8 @@ fn account_panel(a: &AccountReport, i: usize) -> String {
         wk = weekdays(&a.block),
         lg = largest(&a.block),
         mer = merchants(&a.block),
-        led = ledger(a, i),
+        tags = tags(&a.block, colors),
+        led = ledger(a, i, colors),
     )
 }
 
@@ -495,6 +545,7 @@ td{padding:9px 12px;vertical-align:top}
 td:first-child{white-space:nowrap}.ledger td:first-child{white-space:nowrap}
 tbody tr:nth-child(even){background:#F5F5F2}
 .n{text-align:right;white-space:nowrap}.cr{color:var(--credit)}.d{white-space:nowrap}
+.tg{display:inline-flex;align-items:center;gap:6px}.tg i{width:10px;height:10px;border-radius:50%;display:inline-block}
 td small{display:block;color:var(--muted);font-size:13px}
 .ledger td:nth-child(2){min-width:280px;overflow-wrap:anywhere}
 .bars text{font:12px Inter,sans-serif;fill:var(--muted)}
@@ -581,7 +632,7 @@ pub fn render(r: &Report, f: &Fonts) -> String {
          <h3>Month by month</h3>{}{}\
          <h3>Habits</h3>{}{}\
          <h3>Biggest expenses</h3>{}\
-         <h3>Top merchants</h3>{}\
+         <h3>Top merchants</h3>{}{}\
          <h3>What may come next</h3>{}\
          <h3>Charges that repeat</h3>{}\
          <h3>Accounts</h3>{}\
@@ -597,13 +648,14 @@ pub fn render(r: &Report, f: &Fonts) -> String {
         weekdays(&r.all),
         largest(&r.all),
         merchants(&r.all),
+        tags(&r.all, &r.tag_colors),
         outlook(r),
         recurring(r),
         accounts_table(r),
         notes(r),
     );
     for (i, a) in r.accounts.iter().enumerate() {
-        h.push_str(&account_panel(a, i + 1));
+        h.push_str(&account_panel(a, i + 1, &r.tag_colors));
     }
     let _ = write!(
         h,

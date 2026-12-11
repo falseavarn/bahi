@@ -14,7 +14,7 @@ pub mod pdf;
 
 use crate::{
     Txn,
-    backup::{AccountData, Backup, PatternData, Summary as DataSummary, TxnData},
+    backup::{AccountData, Backup, PatternData, Summary as DataSummary, TagRuleData, TxnData},
     patterns::Pattern,
     reports::{
         self, BalanceProjection, Bucket, MonthPace, Options, Period, Recurring, Row, Total,
@@ -30,13 +30,18 @@ use chrono::{Datelike, NaiveDate};
 pub fn collect(
     store: &crate::store::Store,
     categorizer: &crate::patterns::Categorizer,
+    tag_rules: &crate::tags::TagRules,
 ) -> Result<(Vec<Tx>, usize), String> {
     use crate::transfers::{Leg, match_own};
     let mut txs = Vec::new();
+    let mut manual = store.manual_tags().map_err(|e| e.to_string())?;
     for a in store.accounts().map_err(|e| e.to_string())? {
-        for txn in store.txns(a.id).map_err(|e| e.to_string())? {
+        for (id, txn) in store.txns_with_ids(a.id).map_err(|e| e.to_string())? {
             let p = categorizer.categorize(&txn.narration);
             txs.push(Tx {
+                id,
+                tags: manual.remove(&id).unwrap_or_default(),
+                auto_tags: tag_rules.tags_for(&txn.narration),
                 account_id: a.id,
                 merchant: p.map(|p| p.merchant.clone()),
                 category: p.map(|p| p.category.clone()),
@@ -70,16 +75,35 @@ pub fn collect(
 /// One row with the merchant and category that the rules gave it.
 #[derive(Debug, Clone)]
 pub struct Tx {
+    /// Database id. Tags are kept by it.
+    pub id: i64,
     pub account_id: i64,
     pub txn: Txn,
     pub merchant: Option<String>,
     pub category: Option<String>,
+    /// Tags added by hand.
+    pub tags: Vec<String>,
+    /// Tags from tag rules.
+    pub auto_tags: Vec<String>,
+}
+
+impl Tx {
+    /// Hand and rule tags together, sorted, each once.
+    pub fn all_tags(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tags.iter().chain(&self.auto_tags).cloned().collect();
+        v.sort();
+        v.dedup();
+        v
+    }
 }
 
 pub struct Input<'a> {
     pub accounts: &'a [Account],
     pub txs: &'a [Tx],
     pub user_patterns: &'a [Pattern],
+    pub tag_rules: &'a [crate::tags::TagRule],
+    /// Tag to "#RRGGBB".
+    pub tag_colors: &'a std::collections::HashMap<String, String>,
     /// Categories left out of every total. Empty when the user counts transfers.
     pub exclude: Vec<String>,
     /// One account, or all.
@@ -105,6 +129,7 @@ pub struct Line {
     /// Paise. Spending is positive and a refund is negative. For a full row list: credit positive.
     pub amount: i64,
     pub balance: i64,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +165,8 @@ pub struct Block {
     pub figures: Figures,
     pub categories: Vec<Share>,
     pub merchants: Vec<Total>,
+    /// Spending per tag. A row with two tags counts under both, so these do not add up to the total.
+    pub tags: Vec<Total>,
     pub months: Vec<Bucket>,
     /// Spending and count per weekday, Monday first.
     pub weekdays: [(i64, usize); 7],
@@ -178,6 +205,7 @@ pub struct Report {
     pub year: Option<YearProjection>,
     pub runway: Option<BalanceProjection>,
     pub recurring: Vec<Recurring>,
+    pub tag_colors: std::collections::HashMap<String, (u8, u8, u8)>,
 }
 
 /// One slice of a pie chart.
@@ -255,6 +283,7 @@ fn line(t: &Tx, account: &str, amount: i64) -> Line {
         category: t.category.clone(),
         amount,
         balance: t.txn.balance,
+        tags: t.all_tags(),
     }
 }
 
@@ -290,6 +319,7 @@ fn block(txs: &[(&Tx, &str)], o: &Options) -> Block {
         .map_or(0, |c| c.spent);
     let days = (to - from).num_days() + 1;
     let mut weekdays = [(0i64, 0usize); 7];
+    let mut tag_totals: std::collections::HashMap<String, (i64, usize)> = Default::default();
     let mut expenses = Vec::new();
     let mut ledger = Vec::new();
     let (mut debits, mut credits, mut left_out) = (0, 0, 0);
@@ -307,6 +337,11 @@ fn block(txs: &[(&Tx, &str)], o: &Options) -> Block {
             let w = &mut weekdays[t.txn.date.weekday().num_days_from_monday() as usize];
             w.0 += a;
             w.1 += 1;
+            for tag in t.all_tags() {
+                let e = tag_totals.entry(tag).or_default();
+                e.0 += a;
+                e.1 += 1;
+            }
             expenses.push(line(t, acct, a));
         }
         ledger.push(line(t, acct, t.txn.amount));
@@ -316,7 +351,13 @@ fn block(txs: &[(&Tx, &str)], o: &Options) -> Block {
     largest.sort_by_key(|l| std::cmp::Reverse(l.amount));
     largest.truncate(5);
     ledger.sort_by_key(|l| l.date);
+    let mut tags: Vec<Total> = tag_totals
+        .into_iter()
+        .map(|(name, (spent, count))| Total { name, spent, count })
+        .collect();
+    tags.sort_by(|a, b| b.spent.cmp(&a.spent).then(a.name.cmp(&b.name)));
     Block {
+        tags,
         figures: Figures {
             income,
             spent,
@@ -421,6 +462,11 @@ impl Report {
             year,
             runway,
             recurring,
+            tag_colors: i
+                .tag_colors
+                .iter()
+                .filter_map(|(t, c)| Some((t.clone(), crate::tags::parse_color(c)?)))
+                .collect(),
         }
     }
 
@@ -479,10 +525,20 @@ pub fn data_toml(i: &Input) -> Result<String, String> {
                     balance: t.txn.balance,
                     merchant: t.merchant.clone(),
                     category: t.category.clone(),
+                    tags: t.tags.clone(),
+                    auto_tags: t.auto_tags.clone(),
                 })
                 .collect(),
         });
     }
+    b.tag_rules = i
+        .tag_rules
+        .iter()
+        .map(|r| TagRuleData {
+            tag: r.tag.clone(),
+            regex: r.regex.clone(),
+        })
+        .collect();
     b.patterns = i
         .user_patterns
         .iter()
@@ -535,6 +591,17 @@ pub(crate) mod testdata {
     pub fn txs() -> Vec<Tx> {
         let t =
             |id, m, day, amount, balance, n: &str, merchant: Option<&str>, cat: Option<&str>| Tx {
+                id: (m * 100 + day) as i64,
+                tags: if merchant == Some("Swiggy") {
+                    vec!["team lunch".into()]
+                } else {
+                    vec![]
+                },
+                auto_tags: if merchant == Some("Zomato") {
+                    vec!["office".into()]
+                } else {
+                    vec![]
+                },
                 account_id: id,
                 txn: Txn {
                     date: d(m, day),
@@ -598,6 +665,8 @@ pub(crate) mod testdata {
             accounts: &a,
             txs: &t,
             user_patterns: &[],
+            tag_rules: &[],
+            tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],
             account: None,
             range: None,
@@ -628,6 +697,10 @@ mod tests {
         assert_eq!(a.block.ledger.first().unwrap().date, d(4, 2));
         assert_eq!(r.all.largest[0].amount, 120_000);
         assert_eq!(f.unnamed_spend, 9_000);
+        // One tag by hand, one from a rule.
+        let tag = |n: &str| r.all.tags.iter().find(|t| t.name == n).map(|t| t.spent);
+        assert_eq!(tag("team lunch"), Some(45_000));
+        assert_eq!(tag("office"), Some(30_000));
     }
 
     #[test]
@@ -637,6 +710,8 @@ mod tests {
             accounts: &a,
             txs: &t,
             user_patterns: &[],
+            tag_rules: &[],
+            tag_colors: &Default::default(),
             exclude: vec![],
             account: Some(2),
             range: Some((d(5, 1), d(5, 31))),
@@ -655,6 +730,8 @@ mod tests {
             accounts: &[],
             txs: &[],
             user_patterns: &[],
+            tag_rules: &[],
+            tag_colors: &Default::default(),
             exclude: vec![],
             account: None,
             range: None,
@@ -671,6 +748,8 @@ mod tests {
             accounts: &a,
             txs: &t,
             user_patterns: &[],
+            tag_rules: &[],
+            tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],
             account: None,
             range: None,

@@ -4,6 +4,7 @@ use bahi_core::{
     patterns::{Categorizer, Pattern},
     reports::Row,
     store::{Account, Store},
+    tags::{TagRule, TagRules},
 };
 use chrono::NaiveDate;
 
@@ -22,6 +23,11 @@ pub struct Data {
     /// Every row of every account, newest first.
     pub txs: Vec<Tx>,
     pub user_patterns: Vec<Pattern>,
+    pub tag_rules: Vec<TagRule>,
+    /// Tag to "#RRGGBB".
+    pub tag_colors: std::collections::HashMap<String, String>,
+    /// Every tag in use (by hand or by rule) and how many rows carry it.
+    pub tags: Vec<(String, usize)>,
     pub categorizer: Categorizer,
     pub as_of: Option<NaiveDate>,
     /// Rows that are one half of a move between two of the user's accounts.
@@ -32,7 +38,21 @@ impl Data {
     pub fn load(store: &Store) -> Result<Data, String> {
         let user_patterns = store.patterns().map_err(|e| e.to_string())?;
         let categorizer = Categorizer::new(&user_patterns)?;
-        let (txs, own_moves) = bahi_core::export::collect(store, &categorizer)?;
+        let tag_rules = store.tag_rules().map_err(|e| e.to_string())?;
+        let rules = TagRules::new(&tag_rules)?;
+        let (txs, own_moves) = bahi_core::export::collect(store, &categorizer, &rules)?;
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for t in &txs {
+            for tag in t.all_tags() {
+                *counts.entry(tag).or_default() += 1;
+            }
+        }
+        let tag_colors = store.tag_colors().map_err(|e| e.to_string())?;
+        // A tag with a color but no rows still shows, so its color can be changed.
+        for t in tag_colors.keys() {
+            counts.entry(t.clone()).or_default();
+        }
+        let tags = counts.into_iter().collect();
         let mut accounts = Vec::new();
         for account in store.accounts().map_err(|e| e.to_string())? {
             let rows = store.txns(account.id).map_err(|e| e.to_string())?;
@@ -49,6 +69,9 @@ impl Data {
             accounts,
             txs,
             user_patterns,
+            tag_rules,
+            tag_colors,
+            tags,
             categorizer,
             as_of,
             own_moves,
@@ -93,5 +116,13 @@ pub fn account_name(a: &Account) -> String {
         format!("{} ending {tail}", a.bank.name())
     } else {
         format!("{} ({tail})", a.label)
+    }
+}
+
+impl Data {
+    /// The color of a tag as an egui color, if it has one.
+    pub fn tag_color(&self, tag: &str) -> Option<eframe::egui::Color32> {
+        let (r, g, b) = bahi_core::tags::parse_color(self.tag_colors.get(tag)?)?;
+        Some(eframe::egui::Color32::from_rgb(r, g, b))
     }
 }

@@ -430,6 +430,7 @@ fn overview(d: &mut Doc, r: &Report) {
     biggest(d, &r.all);
     d.heading("Top merchants");
     merchants(d, &r.all);
+    tag_table(d, &r.all);
     d.heading("What may come next");
     outlook(d, r);
     d.heading("Charges that repeat");
@@ -620,6 +621,46 @@ fn habits(d: &mut Doc, b: &Block) {
         .iter()
         .enumerate()
         .map(|(i, (a, n))| vec![fmt::WEEKDAYS[i].to_string(), rupee(*a), n.to_string()])
+        .collect();
+    d.table(&cols, &rows, 8.5);
+}
+
+fn tag_table(d: &mut Doc, b: &Block) {
+    if b.tags.is_empty() {
+        return;
+    }
+    d.heading("Spending by tag");
+    d.paragraph(
+        M,
+        W - 2.0 * M,
+        8.5,
+        MUTED,
+        "A row with two tags counts under both, so these rows add up to more than the total.",
+    );
+    let cols = [
+        Col {
+            head: "Tag",
+            x: M,
+            w: 280.0,
+            align: Align::Left,
+        },
+        Col {
+            head: "Rows",
+            x: M + 280.0,
+            w: 60.0,
+            align: Align::Right,
+        },
+        Col {
+            head: "Spent",
+            x: M + 340.0,
+            w: 120.0,
+            align: Align::Right,
+        },
+    ];
+    let rows: Vec<Vec<String>> = b
+        .tags
+        .iter()
+        .map(|t| vec![t.name.clone(), t.count.to_string(), rupee(t.spent)])
         .collect();
     d.table(&cols, &rows, 8.5);
 }
@@ -834,6 +875,7 @@ fn account(d: &mut Doc, a: &AccountReport) {
     months(d, &a.block);
     d.heading("Top merchants");
     merchants(d, &a.block);
+    tag_table(d, &a.block);
     d.heading(&format!("Expenses ({})", a.block.expenses.len()));
     if a.block.expenses.is_empty() {
         d.paragraph(M, W - 2.0 * M, 9.0, MUTED, "No spending in this period.");

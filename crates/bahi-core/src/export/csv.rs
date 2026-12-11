@@ -19,7 +19,7 @@ fn field(s: &str, text: bool) -> String {
 
 pub fn expenses(r: &Report) -> String {
     let mut out =
-        String::from("date,account,narration,merchant,category,amount_inr,balance_inr\r\n");
+        String::from("date,account,narration,merchant,category,tags,amount_inr,balance_inr\r\n");
     let mut lines: Vec<&super::Line> = r.all.expenses.iter().collect();
     lines.sort_by_key(|l| l.date);
     for l in lines {
@@ -29,6 +29,7 @@ pub fn expenses(r: &Report) -> String {
             field(&l.narration, true),
             field(l.merchant.as_deref().unwrap_or(""), true),
             field(l.category.as_deref().unwrap_or(""), true),
+            field(&l.tags.join("; "), true),
             fmt::plain(l.amount),
             fmt::plain(l.balance),
         ];
@@ -56,6 +57,8 @@ mod tests {
         let text = expenses(&r);
         assert_eq!(text.lines().count(), 1 + 4);
         assert!(text.contains("'=HYPERLINK"));
+        assert!(text.contains(",team lunch,"));
+        assert!(text.contains(",office,"));
         assert!(!text.contains("Own transfer"));
         // Oldest first.
         assert!(text.lines().nth(1).unwrap().starts_with("2026-04-02"));

@@ -111,6 +111,8 @@ impl App {
             self.data.txs.clone(),
             self.data.user_patterns.clone(),
         );
+        let tag_rules = self.data.tag_rules.clone();
+        let tag_colors = self.data.tag_colors.clone();
         let (account, exclude) = (self.account, self.options().exclude);
         let range = self.export.year.and_then(|y| {
             Some((
@@ -131,6 +133,8 @@ impl App {
                 accounts: &accounts,
                 txs: &txs,
                 user_patterns: &patterns,
+                tag_rules: &tag_rules,
+                tag_colors: &tag_colors,
                 exclude,
                 account,
                 range,

@@ -13,12 +13,15 @@ fn main() -> Result<(), String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
     let user = store.patterns().map_err(|e| e.to_string())?;
     let cat = Categorizer::new(&user)?;
-    let (txs, _) = export::collect(&store, &cat)?;
+    let tag_rules = store.tag_rules().map_err(|e| e.to_string())?;
+    let (txs, _) = export::collect(&store, &cat, &bahi_core::tags::TagRules::new(&tag_rules)?)?;
     let accounts = store.accounts().map_err(|e| e.to_string())?;
     let input = Input {
         accounts: &accounts,
         txs: &txs,
         user_patterns: &user,
+        tag_rules: &tag_rules,
+        tag_colors: &store.tag_colors().map_err(|e| e.to_string())?,
         exclude: vec!["Transfers".into()],
         account: None,
         range: None,
