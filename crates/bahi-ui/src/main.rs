@@ -6,6 +6,7 @@ mod export;
 mod outlook;
 mod overview;
 mod patterns;
+mod splash;
 mod theme;
 mod transactions;
 
@@ -103,12 +104,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(db_path: String) -> Result<App, String> {
-        if let Some(dir) = std::path::Path::new(&db_path).parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let store = Store::open(&db_path).map_err(|e| e.to_string())?;
-        let data = Data::load(&store)?;
+    fn new(db_path: String, store: Store, data: Data) -> App {
         let (tx, rx) = channel();
         let mut screen = if data.accounts.is_empty() {
             Screen::Accounts
@@ -121,7 +117,7 @@ impl App {
         {
             screen = Screen::ALL[n.clamp(1, 5) - 1].0;
         }
-        Ok(App {
+        App {
             store,
             db_path,
             data,
@@ -145,7 +141,7 @@ impl App {
                     .and_then(|s| s.parse().ok()),
             ),
             export: export::State::new(std::env::var_os("BAHI_EXPORT").is_some()),
-        })
+        }
     }
 
     pub fn options(&self) -> Options {
@@ -425,13 +421,13 @@ fn db_path() -> String {
 }
 
 fn main() -> eframe::Result {
-    let app = App::new(db_path());
     eframe::run_native(
         "Bahi",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1280.0, 820.0])
-                .with_min_inner_size([960.0, 600.0])
+                // The splash window; `splash::Boot` grows it into the app window.
+                .with_inner_size([420.0, 240.0])
+                .with_decorations(false)
                 .with_title("Bahi")
                 .with_icon(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/icon.png"))
@@ -442,7 +438,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme::fonts(&cc.egui_ctx);
             theme::style(&cc.egui_ctx);
-            app.map(|a| Box::new(a) as _).map_err(Into::into)
+            Ok(Box::new(splash::Boot::start(&cc.egui_ctx, db_path())))
         }),
     )
 }

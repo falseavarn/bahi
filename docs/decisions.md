@@ -137,3 +137,19 @@ Rejected: tags on built-in rules (no personal names or purposes belong in built-
 
 Reason: the founder asked for a suggested color when a tag is made. The store picks it (first unused preset, else the least used), so every path that makes a tag (hand, rule, prompt, restore) behaves the same. A restore sets backed-up colors first, so it does not overwrite them with new suggestions.
 Rejected: no color until the user picks one (tags look the same and the choice is easy to forget). Colors in the PDF tag table (swatches need the row positions, which change at page breaks).
+
+## 2026-12-11: Splash is a card in the main window, with a 2 s minimum
+
+Reason: the founder asked for a simple centered rectangle with the logo, the name, a loading state and the byline "by falseavarn". The database opens on a worker thread (`splash::Boot`), so the card is real loading, not a fake. The minimum time stops a flash on a fast start.
+Rejected: a separate borderless window (more window code for the same look). Image loader crates (the card draws the PNG as a texture).
+
+## 2026-12-11: Splash and app share one window
+
+Reason: the founder saw a second window behind the splash. The window now starts as the small borderless splash and grows into the app window with viewport commands, so only one window ever exists.
+Rejected: a second splash window (it caused the extra window). Rejected: a hidden main window (it still shows in the taskbar).
+Limit: the position is left to the window manager, so the splash may not sit at the exact screen center (Wayland ignores window positions).
+
+## 2026-12-11: Overview table columns follow the pane width
+
+Reason: fixed columns (570 px) were wider than the left pane at small window sizes, and the right pane did not follow when the window shrank. The three money columns now take 60 to 140 px from the available width, and all columns clip.
+Limit: a long amount can be cut off in a narrow window. Not yet checked by resizing.

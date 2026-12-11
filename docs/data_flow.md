@@ -25,6 +25,8 @@ flowchart LR
   M2 --> L
 ```
 
+Start-up: `splash::Boot::start` spawns a thread that runs `Store::open` and `Data::load`, then sends the result to `Boot` over a channel. `Boot` builds `App::new(db_path, store, data)` and delegates drawing to it.
+
 Files: `crates/bahi-ui/src/main.rs` (shell and import jobs), `data.rs` (load), one file per screen.
 
 ## Export and backup

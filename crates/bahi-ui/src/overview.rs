@@ -211,13 +211,16 @@ fn chart(ui: &mut egui::Ui, buckets: &[Bucket], period: Period) {
 }
 
 fn buckets_table(ui: &mut egui::Ui, buckets: &[Bucket], period: Period) {
+    // Fixed 570 px of columns was wider than the left pane at small window sizes, and the right
+    // pane did not come back after a resize. Size the columns from the width we have instead.
+    let money = ((ui.available_width() - 110.0 - 44.0) / 3.0).clamp(60.0, 140.0);
     TableBuilder::new(ui)
         .striped(true)
-        .column(Column::exact(150.0))
-        .column(Column::exact(140.0))
-        .column(Column::exact(140.0))
-        .column(Column::exact(140.0))
-        .column(Column::remainder())
+        .column(Column::exact(110.0).clip(true))
+        .column(Column::exact(money).clip(true))
+        .column(Column::exact(money).clip(true))
+        .column(Column::exact(money).clip(true))
+        .column(Column::remainder().clip(true))
         .header(22.0, |mut h| {
             for (i, t) in ["Period", "Spent", "Income", "Net", "Rows"]
                 .into_iter()
