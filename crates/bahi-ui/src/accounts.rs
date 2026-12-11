@@ -2,7 +2,6 @@
 
 use crate::{App, JobState, theme};
 use eframe::egui::{self, RichText, Sense, Stroke, StrokeKind, vec2};
-use egui_extras::{Column, TableBuilder};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("Accounts");
@@ -65,7 +64,7 @@ fn jobs(app: &mut App, ui: &mut egui::Ui) {
                 JobState::NeedsPassword | JobState::WrongPassword => {
                     let wrong = matches!(job.state, JobState::WrongPassword);
                     ui.label(RichText::new(if wrong { "Wrong password" } else { "Needs a password" }).color(theme::WARN));
-                    let edit = ui.add(egui::TextEdit::singleline(&mut job.password).password(true).hint_text("Password").desired_width(160.0));
+                    let edit = ui.add(fastframe_ui::Input::new(&mut job.password).password().placeholder("Password").width(160.0));
                     let go = ui.add_enabled(!job.password.is_empty(), theme::primary_button("Open")).clicked();
                     if go || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !job.password.is_empty()) {
                         retry = Some(job.id);
@@ -110,76 +109,76 @@ fn table(app: &mut App, ui: &mut egui::Ui) {
     }
     theme::section(ui, "Your accounts");
     let mut label_change: Option<(i64, String)> = None;
-    TableBuilder::new(ui)
-        .striped(true)
-        .column(Column::exact(130.0))
-        .column(Column::exact(110.0))
-        .column(Column::exact(150.0))
-        .column(Column::exact(180.0))
-        .column(Column::exact(60.0))
-        .column(Column::exact(190.0))
-        .column(Column::remainder())
-        .header(22.0, |mut h| {
-            for t in [
-                "Bank",
-                "Customer ID",
-                "Account number",
-                "Label",
-                "Rows",
-                "Covers",
-                "Latest balance",
-            ] {
-                h.col(|ui| {
-                    ui.label(theme::muted(t));
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(26.0, app.data.accounts.len(), |mut row| {
-                let a = &app.data.accounts[row.index()];
-                row.col(|ui| {
-                    ui.label(a.account.bank.name());
-                });
-                row.col(|ui| {
-                    ui.label(RichText::new(&a.account.customer_id).monospace());
-                });
-                row.col(|ui| {
-                    ui.label(RichText::new(&a.account.account_no).monospace());
-                });
-                row.col(|ui| {
+    use fastframe_ui::Column;
+    let columns = [
+        Column::new("bank", "Bank").width(130.0),
+        Column::new("customer", "Customer ID").width(110.0),
+        Column::new("number", "Account number").width(150.0),
+        Column::new("label", "Label").width(190.0),
+        Column::new("rows", "Rows").width(60.0).text_right(),
+        Column::new("covers", "Covers").width(240.0),
+        Column::new("balance", "Latest balance")
+            .width(140.0)
+            .text_right()
+            .fill(),
+    ];
+    let accounts = &app.data.accounts;
+    theme::table_rows(
+        ui,
+        "accounts",
+        &columns,
+        accounts.len(),
+        400.0,
+        Some(38.0),
+        |ui, cell| {
+            let a = &accounts[cell.row];
+            match cell.column {
+                0 => {
+                    cell.label(ui, a.account.bank.name());
+                }
+                1 => {
+                    cell.label(ui, theme::num(a.account.customer_id.clone(), None));
+                }
+                2 => {
+                    cell.label(ui, theme::num(a.account.account_no.clone(), None));
+                }
+                3 => {
                     let mut text = a.account.label.clone();
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut text)
-                                .hint_text("Add a label")
-                                .desired_width(160.0),
+                            fastframe_ui::Input::new(&mut text)
+                                .placeholder("Add a label")
+                                .width(170.0),
                         )
                         .lost_focus()
                         && text != a.account.label
                     {
                         label_change = Some((a.account.id, text));
                     }
-                });
-                row.col(|ui| {
-                    ui.label(RichText::new(a.rows.to_string()).monospace());
-                });
-                row.col(|ui| {
+                }
+                4 => {
+                    cell.label(ui, theme::num(a.rows.to_string(), None));
+                }
+                5 => {
                     if let (Some(f), Some(t)) = (a.from, a.to) {
-                        ui.label(format!(
-                            "{} to {}",
-                            f.format("%d %b %Y"),
-                            t.format("%d %b %Y")
-                        ));
+                        cell.label(
+                            ui,
+                            format!("{} to {}", f.format("%d %b %Y"), t.format("%d %b %Y")),
+                        );
                     }
-                });
-                row.col(|ui| {
-                    ui.label(
-                        RichText::new(a.balance.map_or(String::new(), |b| theme::inr(b, false)))
-                            .monospace(),
+                }
+                _ => {
+                    cell.label(
+                        ui,
+                        theme::num(
+                            a.balance.map_or(String::new(), |b| theme::inr(b, false)),
+                            None,
+                        ),
                     );
-                });
-            });
-        });
+                }
+            }
+        },
+    );
     if let Some((id, text)) = label_change {
         if let Err(e) = app.store.set_label(id, text.trim()) {
             app.error = Some(e.to_string());

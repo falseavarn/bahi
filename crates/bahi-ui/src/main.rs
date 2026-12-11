@@ -313,7 +313,7 @@ impl eframe::App for App {
             if let Some(e) = self.error.clone() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(e).color(theme::WARN));
-                    if ui.button("Dismiss").clicked() {
+                    if ui.add(fastframe_ui::Button::new("Dismiss")).clicked() {
                         self.error = None;
                     }
                 });
@@ -386,18 +386,13 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if self.screen != Screen::Accounts {
-                let current = self.account.and_then(|id| self.data.accounts.iter().find(|a| a.account.id == id)).map_or("All accounts".to_string(), |a| data::account_name(&a.account));
-                egui::ComboBox::from_id_salt("account_filter").selected_text(current).width(240.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.account, None, "All accounts");
-                    for a in &self.data.accounts {
-                        ui.selectable_value(&mut self.account, Some(a.account.id), data::account_name(&a.account));
-                    }
-                });
-                ui.checkbox(&mut self.include_transfers, "Count transfers")
+                let items: Vec<_> = self.data.accounts.iter().map(|a| (a.account.id, data::account_name(&a.account))).collect();
+                theme::dropdown(ui, "account_filter", &mut self.account, "All accounts", 240.0, items);
+                ui.add(fastframe_ui::Toggle::new(&mut self.include_transfers, "Count transfers").style(&fastframe_ui::toggle_styles::Checkbox))
                     .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Export and backup").clicked() {
+                if ui.add(fastframe_ui::Button::new("Export and backup")).clicked() {
                     self.export.open = true;
                 }
                 if let Some(d) = self.data.as_of {
@@ -437,6 +432,7 @@ fn main() -> eframe::Result {
         },
         Box::new(|cc| {
             theme::fonts(&cc.egui_ctx);
+            theme::look(&cc.egui_ctx);
             theme::style(&cc.egui_ctx);
             Ok(Box::new(splash::Boot::start(&cc.egui_ctx, db_path())))
         }),

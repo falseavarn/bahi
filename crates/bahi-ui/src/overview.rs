@@ -4,7 +4,7 @@ use crate::{App, theme};
 use bahi_core::reports::{self, Bucket, Period};
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, vec2};
-use egui_extras::{Column, Size, StripBuilder, TableBuilder};
+use egui_extras::{Size, StripBuilder};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Range {
@@ -51,31 +51,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     ui.horizontal(|ui| {
-        for (p, name) in [
-            (Period::Day, "Day"),
-            (Period::Week, "Week"),
-            (Period::Month, "Month"),
-            (Period::Year, "Year"),
-            (Period::FinancialYear, "Financial year"),
-        ] {
-            ui.selectable_value(&mut app.overview.period, p, name);
-        }
+        theme::choice(
+            ui,
+            &mut app.overview.period,
+            &[
+                (Period::Day, "Day"),
+                (Period::Week, "Week"),
+                (Period::Month, "Month"),
+                (Period::Year, "Year"),
+                (Period::FinancialYear, "Financial year"),
+            ],
+        );
         ui.add_space(12.0);
-        egui::ComboBox::from_id_salt("range")
-            .selected_text(match app.overview.range {
-                Range::Last12 => "Last 12 months",
-                Range::FinancialYear => "This financial year",
-                Range::All => "Everything",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.overview.range, Range::Last12, "Last 12 months");
-                ui.selectable_value(
-                    &mut app.overview.range,
-                    Range::FinancialYear,
-                    "This financial year",
-                );
-                ui.selectable_value(&mut app.overview.range, Range::All, "Everything");
-            });
+        let mut range = Some(app.overview.range);
+        ui.add(
+            fastframe_ui::Combobox::new("range", &mut range)
+                .width(180.0)
+                .items([
+                    (Range::Last12, "Last 12 months"),
+                    (Range::FinancialYear, "This financial year"),
+                    (Range::All, "Everything"),
+                ]),
+        );
+        app.overview.range = range.unwrap_or(app.overview.range);
     });
     let from = match app.overview.range {
         Range::Last12 => as_of - Duration::days(365),
@@ -211,62 +209,37 @@ fn chart(ui: &mut egui::Ui, buckets: &[Bucket], period: Period) {
 }
 
 fn buckets_table(ui: &mut egui::Ui, buckets: &[Bucket], period: Period) {
-    // Fixed 570 px of columns was wider than the left pane at small window sizes, and the right
-    // pane did not come back after a resize. Size the columns from the width we have instead.
-    let money = ((ui.available_width() - 110.0 - 44.0) / 3.0).clamp(60.0, 140.0);
-    TableBuilder::new(ui)
-        .striped(true)
-        .column(Column::exact(110.0).clip(true))
-        .column(Column::exact(money).clip(true))
-        .column(Column::exact(money).clip(true))
-        .column(Column::exact(money).clip(true))
-        .column(Column::remainder().clip(true))
-        .header(22.0, |mut h| {
-            for (i, t) in ["Period", "Spent", "Income", "Net", "Rows"]
-                .into_iter()
-                .enumerate()
-            {
-                h.col(|ui| {
-                    ui.with_layout(
-                        if i == 0 {
-                            egui::Layout::left_to_right(egui::Align::Center)
-                        } else {
-                            egui::Layout::right_to_left(egui::Align::Center)
-                        },
-                        |ui| ui.label(theme::muted(t)),
-                    );
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(22.0, buckets.len(), |mut row| {
-                let b = &buckets[buckets.len() - 1 - row.index()];
-                row.col(|ui| {
-                    ui.label(label(b.start, period));
-                });
-                for (v, signed) in [(b.spent, false), (b.income, false), (b.net(), true)] {
-                    row.col(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let t = RichText::new(theme::inr(v, signed)).monospace();
-                            ui.label(if signed && v > 0 {
-                                t.color(theme::CREDIT)
-                            } else {
-                                t
-                            });
-                        });
-                    });
-                }
-                row.col(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(b.count.to_string())
-                                .monospace()
-                                .color(theme::MUTED),
-                        )
-                    });
-                });
-            });
-        });
+    use fastframe_ui::Column;
+    let columns = [
+        Column::new("period", "Period").width(110.0),
+        Column::new("spent", "Spent").width(130.0).text_right(),
+        Column::new("income", "Income").width(130.0).text_right(),
+        Column::new("net", "Net").width(130.0).text_right(),
+        Column::new("rows", "Rows").width(60.0).text_right().fill(),
+    ];
+    theme::table(
+        ui,
+        "overview-buckets",
+        &columns,
+        buckets.len(),
+        ui.available_height().max(120.0),
+        |ui, cell| {
+            let b = &buckets[buckets.len() - 1 - cell.row];
+            match cell.column {
+                0 => cell.label(ui, label(b.start, period)),
+                1 => cell.label(ui, theme::num(theme::inr(b.spent, false), None)),
+                2 => cell.label(ui, theme::num(theme::inr(b.income, false), None)),
+                3 => cell.label(
+                    ui,
+                    theme::num(
+                        theme::inr(b.net(), true),
+                        (b.net() > 0).then_some(theme::CREDIT),
+                    ),
+                ),
+                _ => cell.label(ui, theme::num(b.count.to_string(), Some(theme::MUTED))),
+            };
+        },
+    );
 }
 
 fn categories(

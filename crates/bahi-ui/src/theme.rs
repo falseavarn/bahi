@@ -97,9 +97,33 @@ pub fn dot(ui: &mut egui::Ui, color: Option<Color32>) {
     };
 }
 
-/// The one filled button on a screen.
-pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(OBSIDIAN)).fill(EMBER)
+/// The one filled button on a screen (FastFrame primary, which `look` colors Ember).
+pub fn primary_button(text: &str) -> fastframe_ui::Button<'static> {
+    fastframe_ui::Button::primary(text.to_owned())
+}
+
+/// Draws FastFrame components in the FalseAvarn palette. Call before `style`.
+pub fn look(ctx: &egui::Context) {
+    let b = fastframe_ui::BaseColors {
+        window: OBSIDIAN,
+        panel: RAISED,
+        surface: RAISED,
+        surface_hover: ACTIVE,
+        surface_active: ACTIVE,
+        outline: ACTIVE,
+        text: CANVAS,
+        secondary: MUTED,
+        accent: EMBER,
+        accent_hover: EMBER,
+        on_accent: OBSIDIAN,
+        danger: Color32::from_rgb(0xEF, 0x44, 0x44),
+        warning: WARN,
+        popover: RAISED,
+        scrim: Color32::from_black_alpha(160),
+    };
+    let dark = fastframe_ui::Colors::from_base("FalseAvarn", true, &b);
+    let theme = fastframe_ui::Theme::new("FalseAvarn", dark.clone(), dark);
+    fastframe_ui::set_look(ctx, fastframe_ui::Look::fastframe().with_theme(theme));
 }
 
 pub fn muted(text: impl Into<String>) -> egui::RichText {
@@ -135,6 +159,89 @@ pub fn inr(paise: i64, signed: bool) -> String {
         _ => "",
     };
     format!("{sign}\u{20B9}{grouped}.{ps:02}")
+}
+
+/// A FastFrame table that keeps its column widths between frames. `cell` draws one cell.
+pub fn table(
+    ui: &mut egui::Ui,
+    salt: &str,
+    columns: &[fastframe_ui::Column<'_>],
+    rows: usize,
+    max_height: f32,
+    cell: impl FnMut(&mut egui::Ui, &fastframe_ui::TableCell<'_>),
+) {
+    table_rows(ui, salt, columns, rows, max_height, None, cell);
+}
+
+/// `table` with a row height of its own, for rows that hold a field.
+pub fn table_rows(
+    ui: &mut egui::Ui,
+    salt: &str,
+    columns: &[fastframe_ui::Column<'_>],
+    rows: usize,
+    max_height: f32,
+    row_height: Option<f32>,
+    cell: impl FnMut(&mut egui::Ui, &fastframe_ui::TableCell<'_>),
+) {
+    let id = ui.make_persistent_id(("bahi_table", salt));
+    let mut state: fastframe_ui::TableState = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let mut table = fastframe_ui::Table::new(&mut state, columns)
+        .id_salt(salt.to_owned())
+        .size(fastframe_ui::Size::Small)
+        .bordered(false)
+        .stripe(true)
+        .max_height(max_height);
+    if let Some(h) = row_height {
+        table = table.row_height(h);
+    }
+    table.show_cells(ui, rows, cell);
+    ui.data_mut(|d| d.insert_temp(id, state));
+}
+
+/// A number in the mono face, with the color for a credit or a warning when asked.
+pub fn num(text: String, color: Option<Color32>) -> egui::RichText {
+    let r = egui::RichText::new(text).monospace();
+    match color {
+        Some(c) => r.color(c),
+        None => r,
+    }
+}
+
+/// A dropdown over `items`. `None` shows `placeholder` and can be picked again with the clear button.
+pub fn dropdown<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    salt: impl egui::AsIdSalt,
+    value: &mut Option<T>,
+    placeholder: &str,
+    width: f32,
+    items: impl IntoIterator<Item = (T, String)>,
+) {
+    ui.add(
+        fastframe_ui::Combobox::new(salt, value)
+            .placeholder(placeholder.to_owned())
+            .cleanable(true)
+            .width(width)
+            .items(items),
+    );
+}
+
+/// A strip of joined buttons, one selected: the segmented control for a small enum.
+pub fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
+    use fastframe_ui::{Button, ButtonGroup, button_styles};
+    let mut selected = options
+        .iter()
+        .position(|o| o.0 == *value)
+        .into_iter()
+        .collect::<Vec<_>>();
+    ui.add(
+        ButtonGroup::new()
+            .style(&button_styles::Outline)
+            .buttons(options.iter().map(|o| Button::new(o.1)))
+            .selection(&mut selected),
+    );
+    if let Some(&i) = selected.first() {
+        *value = options[i].0;
+    }
 }
 
 #[cfg(test)]

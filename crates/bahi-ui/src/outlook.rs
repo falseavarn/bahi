@@ -4,7 +4,6 @@ use crate::{App, theme};
 use bahi_core::reports;
 use chrono::Datelike;
 use eframe::egui::{self, RichText};
-use egui_extras::{Column, TableBuilder};
 
 pub struct State {
     avg_months: usize,
@@ -43,38 +42,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             "About {} a month is already committed.",
             theme::inr(monthly, false)
         ));
-        TableBuilder::new(ui)
-            .id_salt("recurring")
-            .striped(true)
-            .max_scroll_height(160.0)
-            .column(Column::exact(220.0))
-            .column(Column::exact(130.0))
-            .column(Column::exact(130.0))
-            .column(Column::remainder())
-            .header(22.0, |mut h| {
-                for t in ["Merchant", "Usual amount", "Last charged", "Next expected"] {
-                    h.col(|ui| {
-                        ui.label(theme::muted(t));
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(22.0, rec.len(), |mut row| {
-                    let r = &rec[row.index()];
-                    row.col(|ui| {
-                        ui.label(&r.merchant);
-                    });
-                    row.col(|ui| {
-                        ui.label(RichText::new(theme::inr(r.amount, false)).monospace());
-                    });
-                    row.col(|ui| {
-                        ui.label(r.last_date.format("%d %b %Y").to_string());
-                    });
-                    row.col(|ui| {
-                        ui.label(r.next_expected.format("%d %b %Y").to_string());
-                    });
-                });
-            });
+        use fastframe_ui::Column;
+        let columns = [
+            Column::new("merchant", "Merchant").width(220.0),
+            Column::new("amount", "Usual amount")
+                .width(130.0)
+                .text_right(),
+            Column::new("last", "Last charged").width(130.0),
+            Column::new("next", "Next expected").width(130.0),
+        ];
+        theme::table(ui, "recurring", &columns, rec.len(), 200.0, |ui, cell| {
+            let r = &rec[cell.row];
+            match cell.column {
+                0 => cell.label(ui, r.merchant.clone()),
+                1 => cell.label(ui, theme::num(theme::inr(r.amount, false), None)),
+                2 => cell.label(ui, r.last_date.format("%d %b %Y").to_string()),
+                _ => cell.label(ui, r.next_expected.format("%d %b %Y").to_string()),
+            };
+        });
     }
 
     theme::section(ui, "If the recent average carries on");
@@ -134,30 +119,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.label(theme::muted(format!("Balance now is the latest balance of each account, as of {}. Transfers are left out unless you count them.", as_of.format("%d %b %Y"))).size(12.0));
-    TableBuilder::new(ui)
-        .id_salt("balances")
-        .striped(true)
-        .column(Column::exact(140.0))
-        .column(Column::exact(160.0))
-        .column(Column::remainder())
-        .header(22.0, |mut h| {
-            for t in ["Month", "Expected balance", ""] {
-                h.col(|ui| {
-                    ui.label(theme::muted(t));
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(22.0, p.balances.len(), |mut row| {
-                let (d, b) = p.balances[row.index()];
-                row.col(|ui| {
-                    ui.label(format!("{} {}", d.format("%b"), d.year()));
-                });
-                row.col(|ui| {
-                    let t = RichText::new(theme::inr(b, false)).monospace();
-                    ui.label(if b < 0 { t.color(theme::WARN) } else { t });
-                });
-                row.col(|_| {});
-            });
-        });
+    use fastframe_ui::Column;
+    let columns = [
+        Column::new("month", "Month").width(140.0),
+        Column::new("balance", "Expected balance")
+            .width(170.0)
+            .text_right()
+            .fill(),
+    ];
+    theme::table(
+        ui,
+        "balances",
+        &columns,
+        p.balances.len(),
+        400.0,
+        |ui, cell| {
+            let (d, b) = p.balances[cell.row];
+            match cell.column {
+                0 => cell.label(ui, format!("{} {}", d.format("%b"), d.year())),
+                _ => cell.label(
+                    ui,
+                    theme::num(theme::inr(b, false), (b < 0).then_some(theme::WARN)),
+                ),
+            };
+        },
+    );
 }
