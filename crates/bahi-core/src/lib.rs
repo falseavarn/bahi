@@ -6,6 +6,7 @@ pub mod hdfc;
 pub mod idfc;
 pub mod patterns;
 pub mod pdf;
+pub mod store;
 
 use chrono::NaiveDate;
 
