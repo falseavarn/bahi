@@ -1,60 +1,183 @@
-//! Your own merchant rules. They run before the built-in ones, so they can override them.
+//! Categories, patterns and tags, with create, edit and delete for each, and a stack of the rows no pattern matches yet.
+//! A pattern has one category (or none) and adds any number of tags. A category has many patterns. A tag needs no pattern.
+//! Your patterns run before the built-in ones.
 
-use crate::{App, theme};
-use bahi_core::patterns as core;
-use eframe::egui::{self, RichText};
-use egui_extras::{Size, StripBuilder};
-use std::collections::{HashMap, HashSet};
+use crate::{App, data::Data, theme};
+use bahi_core::patterns::{self as core, Pattern};
+use eframe::egui::{self, Color32, RichText};
+use fastframe_ui::{Combobox, Dialog};
+use std::collections::HashMap;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Categories,
+    Patterns,
+    Tags,
+    Unclassified,
+}
+
+/// A delete waiting for the user's answer.
+enum Pending {
+    Pattern { id: i64, label: String },
+    Category { name: String, patterns: usize },
+    Tag { name: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Flow {
+    #[default]
+    Debits,
+    Credits,
+}
+
+/// The pattern dialog: new, or edit when `editing` is set.
 #[derive(Default)]
-pub struct State {
+struct Form {
+    open: bool,
+    editing: Option<i64>,
     merchant: String,
-    category: String,
     regex: String,
     /// A narration to try the rule on.
     sample: String,
-    /// Narrations no rule matches, grouped. Built on demand, cleared when data changes.
+    category: Option<String>,
+    tags: Vec<String>,
+    /// Colors picked for tags that do not exist yet ("#RRGGBB").
+    colors: HashMap<String, String>,
+}
+
+/// The category dialog: new, or rename when `old` is set.
+#[derive(Default)]
+struct CatForm {
+    open: bool,
+    old: Option<String>,
+    name: String,
+}
+
+/// The tag dialog: new, or edit when `old` is set. `patterns` are pattern ids.
+#[derive(Default)]
+struct TagForm {
+    open: bool,
+    old: Option<String>,
+    name: String,
+    color: Option<String>,
+    patterns: Vec<i64>,
+}
+
+#[derive(Default)]
+pub struct State {
+    tab: Tab,
+    flow: Flow,
+    form: Form,
+    /// Groups of rows no rule matches. Built on demand, cleared when data changes.
     pub unmatched: Option<Vec<Unmatched>>,
-    /// The answer being typed for each prompt, by the prompt's regex.
+    /// The answer being typed for each group, by `Unmatched::key`.
     prompts: HashMap<String, Prompt>,
-    /// Prompts the user skipped. Kept for this session only.
-    skipped: HashSet<String>,
-    shown: usize,
-    /// "Also tag with" in the new-rule form.
-    tags: String,
-    tag_name: String,
-    tag_regex: String,
+    /// Skipped groups go to the back of the stack: a higher rank comes later. This session only.
+    rank: HashMap<String, u32>,
+    next_rank: u32,
+    /// Groups finished this session.
+    done: usize,
+    /// The rows of the group on top of the stack: its key and the row indices.
+    rows_cache: Option<(String, Vec<usize>)>,
+    /// Category chosen on the Categories tab, and the text in its filter box.
+    selected: Option<String>,
+    filter: String,
+    pattern_filter: String,
+    tag_filter: String,
+    cat_form: CatForm,
+    tag_form: TagForm,
+    /// Text of the last "restore built-in patterns" answer.
+    note: Option<String>,
+    confirm: Option<Pending>,
     /// The color being tried in the picker, and the tag it is for.
-    pick: Option<(String, egui::Color32)>,
+    pick: Option<(String, Color32)>,
 }
 
 #[derive(Default)]
 struct Prompt {
     merchant: Option<String>,
     category: Option<String>,
-    /// Typed when the user picks "New category".
-    new_category: String,
-    tags: String,
+    tags: Vec<String>,
+    colors: HashMap<String, String>,
 }
-
-/// The category list entry that opens a text field for a new one.
-const NEW: &str = "New category...";
 
 #[derive(Clone)]
 pub struct Unmatched {
     suggestion: String,
     sample: String,
+    credit: bool,
     count: usize,
-    spent: i64,
+    /// Absolute total of the rows.
+    total: i64,
+}
+
+impl Unmatched {
+    /// A debit and a credit with the same regex are two groups.
+    fn key(&self) -> String {
+        format!("{}{}", if self.credit { '+' } else { '-' }, self.suggestion)
+    }
 }
 
 impl State {
-    /// Fill the form from a row. The regex is a guess for the user to edit.
+    /// Open the dialog from a row. The regex is a guess for the user to edit.
     pub fn start_from(&mut self, narration: &str, merchant: Option<&str>) {
-        self.sample = narration.to_string();
-        self.regex = core::suggest(narration);
-        if let Some(m) = merchant {
-            self.merchant = m.to_string();
+        self.form = Form {
+            open: true,
+            sample: narration.to_string(),
+            regex: core::suggest(narration),
+            merchant: merchant.map(str::to_string).unwrap_or_default(),
+            ..Default::default()
+        };
+    }
+
+    /// Dev only: `BAHI_TAB=1..4` picks the tab, `BAHI_NEWPAT=1` opens the New pattern dialog.
+    pub fn dev_hooks(&mut self) {
+        match std::env::var("BAHI_TAB").ok().as_deref() {
+            Some("2") => self.tab = Tab::Patterns,
+            Some("3") => self.tab = Tab::Tags,
+            Some("4") => self.tab = Tab::Unclassified,
+            _ => {}
+        }
+        match std::env::var("BAHI_NEWPAT").ok().as_deref() {
+            Some("cat") => self.cat_form.open = true,
+            Some("tag") => self.tag_form.open = true,
+            Some(_) => self.form.open = true,
+            None => {}
+        }
+    }
+
+    /// The top bar button of the open tab.
+    pub fn open_new(&mut self) {
+        match self.tab {
+            Tab::Categories => {
+                self.cat_form = CatForm {
+                    open: true,
+                    ..Default::default()
+                }
+            }
+            Tab::Tags => {
+                self.tag_form = TagForm {
+                    open: true,
+                    ..Default::default()
+                }
+            }
+            _ => {
+                self.form = Form {
+                    open: true,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    /// The label of the top bar button for the open tab. None when the tab has no such button.
+    pub fn new_label(&self) -> Option<&'static str> {
+        match self.tab {
+            Tab::Categories => Some("New category"),
+            Tab::Patterns => Some("New pattern"),
+            Tab::Tags => Some("New tag"),
+            Tab::Unclassified => None,
         }
     }
 }
@@ -65,276 +188,942 @@ fn unmatched(app: &App) -> Vec<Unmatched> {
         .data
         .txs
         .iter()
-        .filter(|t| t.category.is_none() && t.txn.amount < 0)
+        .filter(|t| t.category.is_none() && t.txn.amount != 0)
     {
-        let key = core::suggest(&t.txn.narration);
-        let u = m.entry(key.clone()).or_insert(Unmatched {
-            suggestion: key,
+        let suggestion = core::suggest(&t.txn.narration);
+        let credit = t.txn.amount > 0;
+        let u = Unmatched {
+            suggestion,
             sample: t.txn.narration.clone(),
+            credit,
             count: 0,
-            spent: 0,
-        });
-        u.count += 1;
-        u.spent -= t.txn.amount;
+            total: 0,
+        };
+        let e = m.entry(u.key()).or_insert(u);
+        e.count += 1;
+        e.total += t.txn.amount.abs();
     }
     let mut v: Vec<Unmatched> = m.into_values().collect();
-    v.sort_by(|a, b| b.spent.cmp(&a.spent).then(a.suggestion.cmp(&b.suggestion)));
-    v.truncate(40);
+    v.sort_by(|a, b| b.total.cmp(&a.total).then(a.suggestion.cmp(&b.suggestion)));
     v
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Patterns");
     if app.patterns.unmatched.is_none() {
         app.patterns.unmatched = Some(unmatched(app));
     }
-    StripBuilder::new(ui)
-        .size(Size::remainder())
-        .size(Size::exact(380.0))
-        .horizontal(|mut strip| {
-            strip.cell(|ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("patterns_left")
-                    .show(ui, |ui| {
-                        form(app, ui);
-                        mine(app, ui);
-                        tag_rules(app, ui);
-                        tag_list(app, ui);
-                        built_in(ui);
-                    });
-            });
-            strip.cell(|ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("patterns_right")
-                    .show(ui, |ui| not_matched(app, ui));
-            });
-        });
-}
-
-fn form(app: &mut App, ui: &mut egui::Ui) {
-    theme::section(ui, "New rule");
-    let s = &mut app.patterns;
-    egui::Grid::new("rule_form")
-        .num_columns(2)
-        .spacing([10.0, 6.0])
-        .show(ui, |ui| {
-            ui.label(theme::muted("Merchant"));
-            ui.add(
-                fastframe_ui::Input::new(&mut s.merchant)
-                    .placeholder("Landlord")
-                    .width(280.0),
-            );
-            ui.end_row();
-            ui.label(theme::muted("Category"));
-            ui.add(
-                fastframe_ui::Input::new(&mut s.category)
-                    .placeholder("Rent")
-                    .width(280.0),
-            );
-            ui.end_row();
-            ui.label(theme::muted("Regex"));
-            theme::mono_input(ui, &mut s.regex, "JANESMITH", 280.0);
-            ui.end_row();
-            ui.label(theme::muted("Also tag with"));
-            ui.add(
-                fastframe_ui::Input::new(&mut s.tags)
-                    .placeholder("team lunch, office (optional, comma separated)")
-                    .width(280.0),
-            );
-            ui.end_row();
-            ui.label(theme::muted("Try it on"));
-            ui.add(
-                fastframe_ui::Input::new(&mut s.sample)
-                    .placeholder("Paste a narration")
-                    .width(280.0),
-            );
-            ui.end_row();
-        });
-    let check = if s.regex.is_empty() {
-        None
-    } else {
-        Some(core::validate(&s.regex))
+    let count = |credit: bool| {
+        app.patterns
+            .unmatched
+            .as_ref()
+            .map_or(0, |l| l.iter().filter(|u| u.credit == credit).count())
     };
-    match &check {
-        Some(Err(e)) => {
-            ui.label(
-                RichText::new(format!(
-                    "Not a valid regex: {}",
-                    e.lines().last().unwrap_or("")
-                ))
-                .color(theme::WARN),
+    let (debit_groups, credit_groups) = (count(false), count(true));
+    let unclassified = format!("Unclassified ({})", debit_groups + credit_groups);
+    let (debits, credits) = (
+        format!("Debits ({debit_groups})"),
+        format!("Credits ({credit_groups})"),
+    );
+    ui.horizontal(|ui| {
+        theme::choice(
+            ui,
+            &mut app.patterns.tab,
+            &[
+                (Tab::Categories, "Categories"),
+                (Tab::Patterns, "Patterns"),
+                (Tab::Tags, "Tags"),
+                (Tab::Unclassified, &unclassified),
+            ],
+        );
+        if app.patterns.tab == Tab::Unclassified {
+            ui.add_space(12.0);
+            theme::choice(
+                ui,
+                &mut app.patterns.flow,
+                &[(Flow::Debits, &debits), (Flow::Credits, &credits)],
             );
         }
-        Some(Ok(())) if !s.sample.is_empty() => {
-            let re = core::is_match(&s.regex, &s.sample);
-            ui.label(if re {
-                RichText::new("This rule matches the sample.").color(theme::CREDIT)
-            } else {
-                RichText::new("This rule does not match the sample.").color(theme::WARN)
-            });
-            match app.data.categorizer.categorize(&s.sample) {
-                Some(p) => ui.label(theme::muted(format!(
-                    "Today the sample is {} ({}).",
-                    p.merchant, p.category
-                ))),
-                None => ui.label(theme::muted("Today no rule matches the sample.")),
-            };
-        }
-        _ => {}
-    }
-    ui.label(theme::muted("Rules see the narration in capitals with the spaces removed, so write JANESMITH, not Jane Smith.").size(12.0));
-    let ready = !s.merchant.trim().is_empty()
-        && !s.category.trim().is_empty()
-        && matches!(check, Some(Ok(())));
-    if ui
-        .add_enabled(ready, theme::primary_button("Add rule"))
-        .clicked()
-    {
-        match app
-            .store
-            .add_pattern(s.merchant.trim(), s.category.trim(), &s.regex)
-        {
-            Ok(_) => {
-                let (regex, tags) = (s.regex.clone(), std::mem::take(&mut s.tags));
-                s.merchant.clear();
-                s.category.clear();
-                s.regex.clear();
-                if let Err(e) = add_tags(&app.store, &tags, &regex) {
-                    app.error = Some(e);
-                }
-                app.reload();
-            }
-            Err(e) => app.error = Some(format!("{e:?}")),
-        }
-    }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("categories_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match app.patterns.tab {
+            Tab::Categories => categories_view(app, ui),
+            Tab::Patterns => patterns_view(app, ui),
+            Tab::Tags => tags_view(app, ui),
+            Tab::Unclassified => not_matched(app, ui),
+        });
+    let ctx = ui.ctx().clone();
+    pattern_dialog(app, &ctx);
+    category_dialog(app, &ctx);
+    tag_dialog(app, &ctx);
+    confirm_dialog(app, &ctx);
 }
 
-fn mine(app: &mut App, ui: &mut egui::Ui) {
-    theme::section(ui, "Your rules");
-    if app.data.user_patterns.is_empty() {
-        ui.label(theme::muted("None yet. Built-in rules cover common merchants. Add your own for people, a landlord or an employer."));
+/// Ask before any delete. The delete runs only when the user confirms.
+fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(pending) = &app.patterns.confirm else {
+        return;
+    };
+    let (title, text) = match pending {
+        Pending::Pattern { label, .. } => (
+            "Delete this pattern?",
+            format!(
+                "\"{label}\" stops matching rows and stops adding tags. Its rows go to the next pattern that matches, or to Unclassified."
+            ),
+        ),
+        Pending::Category { name, patterns } => (
+            "Delete this category?",
+            format!(
+                "\"{name}\" and its {patterns} patterns go. Rows they matched go to the next pattern that matches, or to Unclassified."
+            ),
+        ),
+        Pending::Tag { name } => (
+            "Delete this tag?",
+            format!(
+                "\"{name}\" leaves every row, every pattern and the color list. This includes tags you added by hand."
+            ),
+        ),
+    };
+    let mut open = true;
+    let answer = fastframe_ui::AlertDialog::new("confirm_delete")
+        .title(title)
+        .description(text)
+        .confirm()
+        .ok_text("Delete")
+        .destructive()
+        .show(ctx, &mut open);
+    if answer.action.is_none() && open {
         return;
     }
-    let mut delete = None;
-    egui::Grid::new("my_rules")
-        .num_columns(4)
-        .striped(true)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            for p in &app.data.user_patterns {
-                ui.label(&p.merchant);
-                ui.label(&p.category);
-                ui.label(RichText::new(&p.regex).monospace());
-                if ui.small_button("Delete").clicked() {
-                    delete = Some(p.id);
+    let ok = answer.action == Some(fastframe_ui::AlertDialogAction::Ok);
+    let pending = app.patterns.confirm.take();
+    if !ok {
+        return;
+    }
+    let result = match pending {
+        Some(Pending::Pattern { id, .. }) => {
+            app.store.delete_pattern(id).map_err(|e| e.to_string())
+        }
+        Some(Pending::Category { name, .. }) => app
+            .store
+            .delete_category(&name)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Some(Pending::Tag { name }) => app.store.delete_tag(&name).map_err(|e| e.to_string()),
+        None => Ok(()),
+    };
+    if let Err(e) = result {
+        app.error = Some(e);
+    }
+    app.reload();
+}
+
+/// The names of all categories, from the store.
+fn category_names(app: &App) -> Vec<String> {
+    app.data.categories.iter().map(|c| c.0.clone()).collect()
+}
+
+/// Open the pattern dialog filled from a stored pattern.
+fn edit_form(app: &App, p: &Pattern) -> Form {
+    Form {
+        open: true,
+        editing: Some(p.id),
+        merchant: p.merchant.clone(),
+        regex: p.regex.clone(),
+        category: (!p.category.is_empty()).then(|| p.category.clone()),
+        tags: app
+            .data
+            .pattern_tags
+            .get(&p.id)
+            .cloned()
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// Master and detail: the category list on the left, the patterns of the chosen category on the right.
+fn categories_view(app: &mut App, ui: &mut egui::Ui) {
+    let cats = app.data.categories.clone();
+    if cats.is_empty() {
+        ui.label(theme::muted("No categories yet. Use New category."));
+        return;
+    }
+    let s = &mut app.patterns;
+    if s.selected
+        .as_ref()
+        .is_none_or(|c| !cats.iter().any(|x| &x.0 == c))
+    {
+        s.selected = cats.first().map(|c| c.0.clone());
+    }
+    let selected = s.selected.clone().unwrap_or_default();
+    let mut act: Option<Act> = None;
+    let mut pick: Option<String> = None;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        ui.vertical(|ui| {
+            ui.set_width(250.0);
+            ui.add(
+                fastframe_ui::Input::new(&mut app.patterns.filter)
+                    .placeholder("Filter categories")
+                    .width(250.0),
+            );
+            ui.add_space(6.0);
+            let f = app.patterns.filter.to_lowercase();
+            for (name, n) in cats.iter().filter(|c| c.0.to_lowercase().contains(&f)) {
+                if category_row(ui, name, *n, *name == selected) {
+                    pick = Some(name.clone());
                 }
-                ui.end_row();
             }
         });
-    if let Some(id) = delete {
-        if let Err(e) = app.store.delete_pattern(id) {
-            app.error = Some(e.to_string());
-        }
-        app.reload();
+        ui.vertical(|ui| {
+            let n = cats.iter().find(|c| c.0 == selected).map_or(0, |c| c.1);
+            category_detail(app, ui, &selected, n, &mut act);
+        });
+    });
+    if pick.is_some() {
+        app.patterns.selected = pick;
     }
+    let tags_only = app
+        .data
+        .patterns
+        .iter()
+        .filter(|p| p.category.is_empty())
+        .count();
+    if tags_only > 0 {
+        ui.add_space(8.0);
+        ui.label(
+            theme::muted(format!(
+                "{tags_only} patterns have no category and only add tags. They are on the Patterns tab."
+            ))
+            .size(12.0),
+        );
+    }
+    do_act(app, act);
 }
 
-fn built_in(ui: &mut egui::Ui) {
-    let seed = core::seed();
-    ui.add_space(8.0);
-    egui::CollapsingHeader::new(theme::muted(format!("Built-in rules ({})", seed.len()))).show(
-        ui,
-        |ui| {
-            egui::Grid::new("seed_rules")
-                .num_columns(3)
-                .striped(true)
-                .spacing([14.0, 4.0])
-                .show(ui, |ui| {
-                    for p in &seed {
-                        ui.label(&p.merchant);
-                        ui.label(theme::muted(&p.category));
-                        ui.label(RichText::new(&p.regex).monospace().size(12.0));
-                        ui.end_row();
-                    }
-                });
-        },
+/// One category in the list: name, count, and an Ember bar when chosen. True when clicked.
+fn category_row(ui: &mut egui::Ui, name: &str, n: usize, chosen: bool) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    let p = ui.painter();
+    if chosen || resp.hovered() {
+        p.rect_filled(
+            rect,
+            6.0,
+            if chosen {
+                theme::RAISED
+            } else {
+                theme::RAISED.gamma_multiply(0.5)
+            },
+        );
+    }
+    if chosen {
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 7.0), egui::vec2(3.0, 20.0));
+        p.rect_filled(bar, 2.0, theme::EMBER);
+    }
+    let font = egui::FontId::proportional(14.0);
+    let color = if chosen {
+        Color32::WHITE
+    } else {
+        theme::MUTED.gamma_multiply(1.4)
+    };
+    p.text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        font,
+        color,
     );
+    p.text(
+        rect.right_center() - egui::vec2(12.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        n.to_string(),
+        egui::FontId::monospace(12.0),
+        theme::MUTED,
+    );
+    resp.clicked()
 }
 
-/// Make one tag rule per comma-separated tag. Every tag is checked before any is stored.
-fn add_tags(store: &bahi_core::store::Store, tags: &str, regex: &str) -> Result<(), String> {
-    let list: Vec<&str> = tags.split(',').filter(|t| !t.trim().is_empty()).collect();
-    for t in &list {
-        bahi_core::tags::normalize(t).ok_or_else(|| {
-            format!(
-                "\"{}\" is not a tag. A tag is 1 to {} characters.",
-                t.trim(),
-                bahi_core::tags::MAX_LEN
-            )
-        })?;
+/// The chosen category: its title and actions, then one quiet row for each pattern.
+fn category_detail(app: &mut App, ui: &mut egui::Ui, cat: &str, n: usize, act: &mut Option<Act>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(cat).size(22.0).strong());
+        ui.label(theme::muted(format!(
+            "{n} {}",
+            if n == 1 { "pattern" } else { "patterns" }
+        )));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::primary_button("Add pattern")).clicked() {
+                *act = Some(Act::NewIn(cat.to_string()));
+            }
+            ui.menu_button("\u{22EF}", |ui| {
+                if ui.button("Rename category").clicked() {
+                    *act = Some(Act::RenameCategory(cat.to_string()));
+                    ui.close();
+                }
+                if ui
+                    .button(
+                        RichText::new("Delete category")
+                            .color(egui::Color32::from_rgb(0xEF, 0x44, 0x44)),
+                    )
+                    .clicked()
+                {
+                    *act = Some(Act::DeleteCategory(cat.to_string(), n));
+                    ui.close();
+                }
+            });
+        });
+    });
+    ui.add_space(8.0);
+    let rows: Vec<Pattern> = app
+        .data
+        .patterns
+        .iter()
+        .filter(|p| p.category == cat)
+        .cloned()
+        .collect();
+    if rows.is_empty() {
+        ui.add_space(16.0);
+        ui.label(theme::muted(
+            "Empty. Add a pattern to start matching rows into this category.",
+        ));
+        return;
     }
-    for t in list {
-        store.add_tag_rule(t, regex)?;
+    // Quiet header, so each column has a name once instead of once per row.
+    pattern_header(ui, false);
+    for p in &rows {
+        pattern_row(ui, p, &app.data, false, act);
+    }
+}
+
+const PAT_LABEL: f32 = 210.0;
+const PAT_CAT: f32 = 140.0;
+const PAT_TAGS: f32 = 200.0;
+const PAT_ACTIONS: f32 = 110.0;
+
+/// The column rects of a pattern row: label, category (zero wide when `cat` is false), regex, tags, actions.
+fn pattern_cols(rect: egui::Rect, cat: bool) -> [egui::Rect; 5] {
+    let (x0, x1) = (rect.min.x + 10.0, rect.max.x - 10.0);
+    let cat_w = if cat { PAT_CAT + 8.0 } else { 0.0 };
+    let regex_w = (x1 - x0 - PAT_LABEL - cat_w - PAT_TAGS - PAT_ACTIONS - 24.0).max(80.0);
+    let col = |x: f32, w: f32| {
+        egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(w, rect.height()))
+    };
+    let cat_x = x0 + PAT_LABEL + 8.0;
+    let regex_x = cat_x + cat_w;
+    let tags_x = regex_x + regex_w + 8.0;
+    [
+        col(x0, PAT_LABEL),
+        col(cat_x, if cat { PAT_CAT } else { 0.0 }),
+        col(regex_x, regex_w),
+        col(tags_x, PAT_TAGS),
+        col(x1 - PAT_ACTIONS, PAT_ACTIONS),
+    ]
+}
+
+/// A child Ui that fills one cell, centered vertically.
+fn cell(ui: &mut egui::Ui, r: egui::Rect) -> egui::Ui {
+    ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    )
+}
+
+fn pattern_header(ui: &mut egui::Ui, cat: bool) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+    let [label, category, regex, tags, _] = pattern_cols(rect, cat);
+    let mut cols = vec![(label, "Label"), (regex, "Pattern"), (tags, "Adds tags")];
+    if cat {
+        cols.push((category, "Category"));
+    }
+    for (r, t) in cols {
+        cell(ui, r).label(theme::muted(t).size(12.0));
+    }
+}
+
+/// A pattern: label, regex, tags. Edit and Delete show only while the pointer is on the row.
+fn pattern_row(ui: &mut egui::Ui, p: &Pattern, data: &Data, cat: bool, act: &mut Option<Act>) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+    let hot = ui.rect_contains_pointer(rect);
+    if hot {
+        ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+    }
+    let [label, category, regex, tags, actions] = pattern_cols(rect, cat);
+    if cat {
+        let text = if p.category.is_empty() {
+            "Tags only"
+        } else {
+            &p.category
+        };
+        cell(ui, category).add(egui::Label::new(theme::muted(text).size(13.0)).truncate());
+    }
+    cell(ui, label).add(egui::Label::new(RichText::new(&p.merchant).size(14.0)).truncate());
+    cell(ui, regex)
+        .add(
+            egui::Label::new(
+                RichText::new(&p.regex)
+                    .monospace()
+                    .size(12.0)
+                    .color(theme::MUTED),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&p.regex);
+    let mut t = cell(ui, tags);
+    for tag in data.pattern_tags.get(&p.id).into_iter().flatten().take(3) {
+        let c = data.tag_color(tag).unwrap_or(theme::MUTED);
+        t.label(RichText::new("\u{25CF}").color(c).size(11.0));
+        t.label(theme::muted(tag).size(12.0));
+        t.add_space(4.0);
+    }
+    if hot {
+        let mut a = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(actions)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        if a.add(
+            fastframe_ui::Button::new("Delete")
+                .small()
+                .tint(fastframe_ui::Tint::Danger),
+        )
+        .clicked()
+        {
+            *act = Some(Act::DeletePattern(p.clone()));
+        }
+        if a.add(fastframe_ui::Button::new("Edit").small()).clicked() {
+            *act = Some(Act::Edit(p.clone()));
+        }
+    }
+}
+
+/// What a click on a row or card asked for.
+enum Act {
+    Edit(Pattern),
+    DeletePattern(Pattern),
+    NewIn(String),
+    RenameCategory(String),
+    DeleteCategory(String, usize),
+}
+
+fn do_act(app: &mut App, act: Option<Act>) {
+    let Some(act) = act else {
+        return;
+    };
+    match act {
+        Act::Edit(p) => app.patterns.form = edit_form(app, &p),
+        Act::DeletePattern(p) => {
+            app.patterns.confirm = Some(Pending::Pattern {
+                id: p.id,
+                label: p.merchant,
+            })
+        }
+        Act::NewIn(c) => {
+            app.patterns.form = Form {
+                open: true,
+                category: Some(c),
+                ..Default::default()
+            }
+        }
+        Act::RenameCategory(c) => {
+            app.patterns.cat_form = CatForm {
+                open: true,
+                name: c.clone(),
+                old: Some(c),
+            }
+        }
+        Act::DeleteCategory(name, patterns) => {
+            app.patterns.confirm = Some(Pending::Category { name, patterns })
+        }
+    }
+}
+
+fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.add(
+            fastframe_ui::Input::new(&mut app.patterns.pattern_filter)
+                .placeholder("Filter by label, category or regex")
+                .width(320.0),
+        );
+        if ui
+            .add(fastframe_ui::Button::new("Restore built-in patterns").small())
+            .on_hover_text(
+                "Adds back a built-in pattern that you deleted or changed. Your changes stay.",
+            )
+            .clicked()
+        {
+            app.patterns.note = Some(match app.store.restore_builtins() {
+                Ok(0) => "Every built-in pattern is here already.".to_string(),
+                Ok(n) => format!("{n} built-in patterns came back."),
+                Err(e) => e.to_string(),
+            });
+            app.reload();
+        }
+        if let Some(n) = &app.patterns.note {
+            ui.label(theme::muted(n).size(12.0));
+        }
+    });
+    ui.add_space(8.0);
+    let f = app.patterns.pattern_filter.to_lowercase();
+    let mut rows: Vec<Pattern> = app
+        .data
+        .patterns
+        .iter()
+        .filter(|p| {
+            f.is_empty()
+                || p.merchant.to_lowercase().contains(&f)
+                || p.category.to_lowercase().contains(&f)
+                || p.regex.to_lowercase().contains(&f)
+        })
+        .cloned()
+        .collect();
+    rows.sort_by_key(|p| p.merchant.to_lowercase());
+    pattern_header(ui, true);
+    let mut act = None;
+    for p in &rows {
+        pattern_row(ui, p, &app.data, true, &mut act);
+    }
+    if rows.is_empty() {
+        ui.label(theme::muted("No pattern matches the filter."));
+    }
+    do_act(app, act);
+}
+
+/// A category dropdown that can also create a new category by typing its name.
+fn category_picker(
+    ui: &mut egui::Ui,
+    salt: impl egui::AsIdSalt,
+    value: &mut Option<String>,
+    cats: &[String],
+    width: f32,
+) {
+    let mut items: Vec<(String, String)> = cats.iter().map(|c| (c.clone(), c.clone())).collect();
+    if let Some(v) = value.as_ref().filter(|v| !cats.contains(v)) {
+        items.push((v.clone(), v.clone()));
+    }
+    ui.add(
+        Combobox::new(salt, value)
+            .placeholder("Category (type to add a new one)")
+            .width(width)
+            .items(items)
+            .cleanable(true)
+            .create(|t| t.trim().to_owned()),
+    );
+    if value.as_deref() == Some("") {
+        *value = None;
+    }
+}
+
+/// A multi-select over the existing tags that can create new ones. Each new tag gets a color row.
+fn tag_picker(
+    ui: &mut egui::Ui,
+    salt: impl egui::AsIdSalt,
+    tags: &mut Vec<String>,
+    colors: &mut HashMap<String, String>,
+    data: &Data,
+    width: f32,
+) {
+    let mut items: Vec<(String, String)> = data
+        .tags
+        .iter()
+        .map(|(t, _)| (t.clone(), t.clone()))
+        .collect();
+    let missing: Vec<String> = tags
+        .iter()
+        .filter(|t| !items.iter().any(|i| &i.0 == *t))
+        .cloned()
+        .collect();
+    items.extend(missing.into_iter().map(|t| (t.clone(), t)));
+    ui.add(
+        Combobox::multiple(salt, tags)
+            .placeholder("Tags (optional, type to add a new one)")
+            .width(width)
+            .items(items)
+            .create(|t| bahi_core::tags::normalize(t).unwrap_or_default()),
+    );
+    tags.retain(|t| !t.is_empty());
+    colors.retain(|t, _| tags.contains(t));
+    for t in tags
+        .iter()
+        .filter(|t| !data.tags.iter().any(|(x, _)| x == *t))
+    {
+        let used: Vec<String> = data
+            .tag_colors
+            .values()
+            .chain(colors.values())
+            .cloned()
+            .collect();
+        let hex = colors
+            .entry(t.clone())
+            .or_insert_with(|| bahi_core::tags::suggest_color(&used).to_string());
+        color_row(ui, t, hex);
+    }
+}
+
+/// The color choice for a new tag: the 12 presets and a picker.
+fn color_row(ui: &mut egui::Ui, tag: &str, hex: &mut String) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::muted(format!("Color for \"{tag}\"")).size(12.0));
+        for (name, preset) in bahi_core::tags::COLORS {
+            let (r, g, b) = bahi_core::tags::parse_color(preset).unwrap_or((0, 0, 0));
+            let chosen = hex.eq_ignore_ascii_case(preset);
+            let btn = egui::Button::new(if chosen { "\u{2713}" } else { "" })
+                .fill(Color32::from_rgb(r, g, b))
+                .min_size(egui::vec2(20.0, 20.0));
+            if ui.add(btn).on_hover_text(name).clicked() {
+                *hex = preset.to_string();
+            }
+        }
+        let (r, g, b) = bahi_core::tags::parse_color(hex).unwrap_or((0, 0, 0));
+        let mut c = Color32::from_rgb(r, g, b);
+        if ui.color_edit_button_srgba(&mut c).changed() {
+            *hex = bahi_core::tags::hex((c.r(), c.g(), c.b()));
+        }
+    });
+}
+
+/// Save the tags of a pattern, then the colors picked for new tags. Every tag is checked first.
+fn save_tags(
+    store: &bahi_core::store::Store,
+    id: i64,
+    tags: &[String],
+    colors: &HashMap<String, String>,
+) -> Result<(), String> {
+    store.set_pattern_tags(id, tags)?;
+    for t in tags {
+        if let Some(hex) = colors.get(t) {
+            store.set_tag_color(t, hex)?;
+        }
     }
     Ok(())
 }
 
-fn tag_rules(app: &mut App, ui: &mut egui::Ui) {
-    theme::section(ui, "Tag rules");
-    ui.label(theme::muted(
-        "A tag rule adds a tag to every row whose narration matches, old rows too. Tags sit beside the category: Food, tagged team lunch.",
-    ).size(12.0));
-    let mut delete = None;
-    if !app.data.tag_rules.is_empty() {
-        egui::Grid::new("tag_rule_list")
-            .num_columns(3)
-            .striped(true)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                for r in &app.data.tag_rules {
-                    ui.label(&r.tag);
-                    ui.label(RichText::new(&r.regex).monospace());
-                    if ui.small_button("Delete").clicked() {
-                        delete = Some(r.id);
-                    }
-                    ui.end_row();
-                }
-            });
+fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
+    if !app.patterns.form.open {
+        return;
     }
-    let s = &mut app.patterns;
-    let mut add = false;
-    ui.horizontal(|ui| {
-        ui.add(
-            fastframe_ui::Input::new(&mut s.tag_name)
-                .placeholder("Tag")
-                .width(130.0),
-        );
-        theme::mono_input(ui, &mut s.tag_regex, "Regex, like SWIGGY", 180.0);
-        let ready = !s.tag_name.trim().is_empty() && !s.tag_regex.is_empty();
-        add = ui
-            .add_enabled(ready, fastframe_ui::Button::new("Add tag rule"))
-            .clicked();
-    });
-    if add {
-        match app
-            .store
-            .add_tag_rule(&app.patterns.tag_name, &app.patterns.tag_regex)
-        {
-            Ok(_) => {
-                app.patterns.tag_name.clear();
-                app.patterns.tag_regex.clear();
+    let cats = category_names(app);
+    let mut open = true;
+    let mut submit = false;
+    let f = &mut app.patterns.form;
+    let data = &app.data;
+    let editing = f.editing.is_some();
+    Dialog::new("pattern_dialog")
+        .title(if editing { "Edit pattern" } else { "New pattern" })
+        .description("A pattern gives matching rows a merchant label and a category, and adds tags. It also applies to old rows. A category and tags are both optional, but a pattern needs at least one.")
+        .width(500.0)
+        .centered()
+        .show(ctx, &mut open, |ui| {
+            egui::Grid::new("pattern_form")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(theme::muted("Label"));
+                    ui.add(fastframe_ui::Input::new(&mut f.merchant).placeholder("Landlord").width(340.0));
+                    ui.end_row();
+                    ui.label(theme::muted("Regex"));
+                    theme::mono_input(ui, &mut f.regex, "JANESMITH", 340.0);
+                    ui.end_row();
+                    ui.label(theme::muted("Try it on"));
+                    ui.add(fastframe_ui::Input::new(&mut f.sample).placeholder("Paste a narration").width(340.0));
+                    ui.end_row();
+                    ui.label(theme::muted("Category"));
+                    category_picker(ui, "form_cat", &mut f.category, &cats, 340.0);
+                    ui.end_row();
+                    ui.label(theme::muted("Tags"));
+                    ui.vertical(|ui| tag_picker(ui, "form_tags", &mut f.tags, &mut f.colors, data, 340.0));
+                    ui.end_row();
+                });
+            let check = (!f.regex.is_empty()).then(|| core::validate(&f.regex));
+            match &check {
+                Some(Err(e)) => {
+                    ui.label(
+                        RichText::new(format!("Not a valid regex: {}", e.lines().last().unwrap_or("")))
+                            .color(theme::WARN),
+                    );
+                }
+                Some(Ok(())) if !f.sample.is_empty() => {
+                    ui.label(if core::is_match(&f.regex, &f.sample) {
+                        RichText::new("This pattern matches the sample.").color(theme::CREDIT)
+                    } else {
+                        RichText::new("This pattern does not match the sample.").color(theme::WARN)
+                    });
+                    match data.categorizer.categorize(&f.sample) {
+                        Some(p) => ui.label(theme::muted(format!("Today the sample is {} ({}).", p.merchant, p.category))),
+                        None => ui.label(theme::muted("Today no pattern matches the sample.")),
+                    };
+                }
+                _ => {}
+            }
+            ui.label(theme::muted("Patterns see the narration in capitals with the spaces removed, so write JANESMITH, not Jane Smith.").size(12.0));
+            let has_category = f.category.as_deref().is_some_and(|c| !c.trim().is_empty());
+            let ready = !f.merchant.trim().is_empty()
+                && (has_category || !f.tags.is_empty())
+                && matches!(check, Some(Ok(())));
+            ui.add_space(6.0);
+            if ui
+                .add_enabled(ready, theme::primary_button(if editing { "Save pattern" } else { "Add pattern" }))
+                .clicked()
+            {
+                submit = true;
+            }
+        });
+    if submit {
+        let f = &app.patterns.form;
+        let category = f.category.clone().unwrap_or_default();
+        let saved = match f.editing {
+            Some(id) => app
+                .store
+                .update_pattern(id, f.merchant.trim(), category.trim(), &f.regex)
+                .map(|_| id),
+            None => app
+                .store
+                .add_pattern(f.merchant.trim(), category.trim(), &f.regex),
+        };
+        match saved {
+            Ok(id) => {
+                if let Err(e) = save_tags(&app.store, id, &f.tags, &f.colors) {
+                    app.error = Some(e);
+                }
+                app.patterns.form = Form::default();
+                app.reload();
+            }
+            Err(e) => app.error = Some(format!("{e:?}")),
+        }
+    } else if !open {
+        app.patterns.form.open = false;
+    }
+}
+
+fn category_dialog(app: &mut App, ctx: &egui::Context) {
+    if !app.patterns.cat_form.open {
+        return;
+    }
+    let mut open = true;
+    let mut submit = false;
+    let f = &mut app.patterns.cat_form;
+    let renaming = f.old.is_some();
+    Dialog::new("category_dialog")
+        .title(if renaming { "Rename category" } else { "New category" })
+        .description("A category can be empty. Add patterns to it from its card or from the New pattern dialog.")
+        .width(380.0)
+        .centered()
+        .show(ctx, &mut open, |ui| {
+            ui.add(fastframe_ui::Input::new(&mut f.name).placeholder("Category name").width(330.0));
+            ui.add_space(6.0);
+            if ui
+                .add_enabled(!f.name.trim().is_empty(), theme::primary_button(if renaming { "Rename" } else { "Add category" }))
+                .clicked()
+            {
+                submit = true;
+            }
+        });
+    if submit {
+        let f = &app.patterns.cat_form;
+        let result = match &f.old {
+            Some(old) => app.store.rename_category(old, &f.name),
+            None => app.store.add_category(&f.name),
+        };
+        match result {
+            Ok(()) => {
+                app.patterns.cat_form = CatForm::default();
                 app.reload();
             }
             Err(e) => app.error = Some(e),
         }
+    } else if !open {
+        app.patterns.cat_form.open = false;
     }
-    preset_buttons(ui, &mut app.patterns.tag_name);
-    if let Some(id) = delete {
-        if let Err(e) = app.store.delete_tag_rule(id) {
-            app.error = Some(e.to_string());
+}
+
+fn tag_dialog(app: &mut App, ctx: &egui::Context) {
+    if !app.patterns.tag_form.open {
+        return;
+    }
+    let items: Vec<(i64, String)> = app
+        .data
+        .patterns
+        .iter()
+        .map(|p| {
+            let c = if p.category.is_empty() {
+                "tags only"
+            } else {
+                &p.category
+            };
+            (p.id, format!("{} ({c})", p.merchant))
+        })
+        .collect();
+    let used: Vec<String> = app.data.tag_colors.values().cloned().collect();
+    let mut open = true;
+    let mut submit = false;
+    let f = &mut app.patterns.tag_form;
+    let editing = f.old.is_some();
+    Dialog::new("tag_dialog")
+        .title(if editing { "Edit tag" } else { "New tag" })
+        .description("A tag needs no pattern. Pick patterns only if you want the tag put on matching rows by itself.")
+        .width(460.0)
+        .centered()
+        .show(ctx, &mut open, |ui| {
+            egui::Grid::new("tag_form")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(theme::muted("Name"));
+                    ui.add(fastframe_ui::Input::new(&mut f.name).placeholder("team lunch").width(310.0));
+                    ui.end_row();
+                    ui.label(theme::muted("Patterns"));
+                    ui.add(
+                        Combobox::multiple("tag_form_patterns", &mut f.patterns)
+                            .placeholder("Optional, for auto-tagging")
+                            .width(310.0)
+                            .items(items.clone()),
+                    );
+                    ui.end_row();
+                });
+            if !editing {
+                preset_buttons(ui, &mut f.name);
+            }
+            let hex = f
+                .color
+                .get_or_insert_with(|| bahi_core::tags::suggest_color(&used).to_string());
+            if bahi_core::tags::normalize(&f.name).is_some() {
+                color_row(ui, f.name.trim(), hex);
+            }
+            ui.add_space(6.0);
+            let ok = bahi_core::tags::normalize(&f.name).is_some();
+            if ui
+                .add_enabled(ok, theme::primary_button(if editing { "Save tag" } else { "Add tag" }))
+                .clicked()
+            {
+                submit = true;
+            }
+        });
+    if submit {
+        let f = &app.patterns.tag_form;
+        let store = &app.store;
+        let result = (|| {
+            let name = match &f.old {
+                Some(old) => {
+                    store.rename_tag(old, &f.name)?;
+                    bahi_core::tags::normalize(&f.name).unwrap_or_default()
+                }
+                None => store.create_tag(&f.name, None)?,
+            };
+            store.set_tag_patterns(&name, &f.patterns)?;
+            if let Some(hex) = &f.color {
+                store.set_tag_color(&name, hex)?;
+            }
+            Ok::<(), String>(())
+        })();
+        match result {
+            Ok(()) => {
+                app.patterns.tag_form = TagForm::default();
+                app.reload();
+            }
+            Err(e) => app.error = Some(e),
         }
-        app.reload();
+    } else if !open {
+        app.patterns.tag_form.open = false;
     }
+}
+
+/// Every tag as a quiet row: color dot, name, counts. Edit and Delete show on hover.
+fn tags_view(app: &mut App, ui: &mut egui::Ui) {
+    if app.data.tags.is_empty() {
+        ui.label(theme::muted("No tags yet. Use New tag."));
+        return;
+    }
+    ui.add(
+        fastframe_ui::Input::new(&mut app.patterns.tag_filter)
+            .placeholder("Filter tags")
+            .width(320.0),
+    );
+    ui.label(
+        theme::muted("A tag goes on rows by hand, or by a pattern that lists it. Click a dot to change its color.")
+            .size(12.0),
+    );
+    ui.add_space(6.0);
+    let f = app.patterns.tag_filter.to_lowercase();
+    let tags: Vec<(String, usize)> = app
+        .data
+        .tags
+        .iter()
+        .filter(|t| t.0.contains(&f))
+        .cloned()
+        .collect();
+    let mut action = None;
+    let mut edit: Option<String> = None;
+    let mut delete: Option<String> = None;
+    for (tag, n) in &tags {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+        let hot = ui.rect_contains_pointer(rect);
+        if hot {
+            ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+        }
+        let pats = app.store.patterns_of_tag(tag).unwrap_or_default();
+        let r = |x: f32, w: f32| {
+            egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + x, rect.min.y),
+                egui::vec2(w, rect.height()),
+            )
+        };
+        let current = app.data.tag_color(tag);
+        let mut dot_ui = cell(ui, r(6.0, 40.0));
+        let dot = match current {
+            Some(c) => RichText::new("\u{25CF}").color(c).size(16.0),
+            None => RichText::new("\u{25CB}").color(theme::MUTED).size(16.0),
+        };
+        dot_ui.menu_button(dot, |ui| color_menu(app, ui, tag, current, &mut action));
+        cell(ui, r(50.0, 240.0)).add(egui::Label::new(RichText::new(tag).size(14.0)).truncate());
+        let counts = format!(
+            "{n} {}, {} {}",
+            if *n == 1 { "row" } else { "rows" },
+            pats.len(),
+            if pats.len() == 1 {
+                "pattern"
+            } else {
+                "patterns"
+            }
+        );
+        cell(ui, r(300.0, 220.0)).label(theme::muted(counts).size(12.0));
+        if hot {
+            let mut a = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(r(rect.width() - 120.0, 110.0))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            if a.add(
+                fastframe_ui::Button::new("Delete")
+                    .small()
+                    .tint(fastframe_ui::Tint::Danger),
+            )
+            .clicked()
+            {
+                delete = Some(tag.clone());
+            }
+            if a.add(fastframe_ui::Button::new("Edit").small()).clicked() {
+                edit = Some(tag.clone());
+            }
+        }
+        if edit.as_deref() == Some(tag.as_str()) {
+            app.patterns.tag_form = TagForm {
+                open: true,
+                old: Some(tag.clone()),
+                name: tag.clone(),
+                color: app.data.tag_colors.get(tag).cloned(),
+                patterns: pats,
+            };
+        }
+    }
+    if let Some(name) = delete {
+        app.patterns.confirm = Some(Pending::Tag { name });
+    }
+    apply_color(app, action);
 }
 
 /// Small buttons for the preset tags. A click puts the tag in `target`.
@@ -350,146 +1139,313 @@ pub fn preset_buttons(ui: &mut egui::Ui, target: &mut String) {
     });
 }
 
-fn not_matched(app: &mut App, ui: &mut egui::Ui) {
-    theme::section(ui, "Debits no rule matches yet");
-    let list: Vec<Unmatched> = app
+/// Groups of one direction, in stack order: skipped ones sit lower, then the biggest first.
+fn stack(app: &App) -> Vec<Unmatched> {
+    let credit = app.patterns.flow == Flow::Credits;
+    let mut list: Vec<Unmatched> = app
         .patterns
         .unmatched
         .clone()
         .unwrap_or_default()
         .into_iter()
-        .filter(|u| !app.patterns.skipped.contains(&u.suggestion))
+        .filter(|u| u.credit == credit)
         .collect();
+    // The sort is stable, so groups with the same rank keep their biggest-first order.
+    list.sort_by_key(|u| app.patterns.rank.get(&u.key()).copied().unwrap_or(0));
+    list
+}
+
+/// One group at a time, like a stack of tasks: finish or skip the top one and the next comes up.
+fn not_matched(app: &mut App, ui: &mut egui::Ui) {
+    let list = stack(app);
+    let credit = app.patterns.flow == Flow::Credits;
     if list.is_empty() {
-        ui.label(theme::muted(
-            "Every debit has a rule, or you skipped the rest.",
-        ));
+        ui.add_space(24.0);
+        ui.label(RichText::new("Nothing left").size(18.0));
+        ui.label(theme::muted(format!(
+            "Every {} has a pattern.{}",
+            if credit { "credit" } else { "debit" },
+            if app.patterns.done > 0 {
+                format!(" You finished {} this session.", app.patterns.done)
+            } else {
+                String::new()
+            }
+        )));
         return;
     }
-    ui.label(theme::muted(format!(
-        "{} groups, biggest first. Choose a category and add the rule. It joins Your rules and applies to every matching row.",
-        list.len()
-    )).size(12.0));
-    let cats = core::categories(&app.data.user_patterns);
-    if app.patterns.shown == 0 {
-        app.patterns.shown = 8;
+    ui.label(
+        theme::muted(format!(
+            "{} left, {} done this session. Biggest first. Add a pattern to finish one, or skip it to the back of the stack.",
+            list.len(),
+            app.patterns.done
+        ))
+        .size(12.0),
+    );
+    ui.add_space(6.0);
+    let top = list[0].clone();
+    let key = top.key();
+    if app
+        .patterns
+        .rows_cache
+        .as_ref()
+        .is_none_or(|(k, _)| *k != key)
+    {
+        let rows: Vec<usize> = app
+            .data
+            .txs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.category.is_none()
+                    && t.txn.amount != 0
+                    && (t.txn.amount > 0) == top.credit
+                    && core::suggest(&t.txn.narration) == top.suggestion
+            })
+            .map(|(i, _)| i)
+            .collect();
+        app.patterns.rows_cache = Some((key.clone(), rows));
     }
-    let mut add = None;
-    let mut edit = None;
-    let mut skip = None;
-    for u in list.iter().take(app.patterns.shown) {
-        let p = app
-            .patterns
-            .prompts
-            .entry(u.suggestion.clone())
-            .or_default();
-        let merchant = p
-            .merchant
-            .get_or_insert_with(|| core::guess_merchant(&u.sample))
-            .clone();
-        let mut merchant = merchant;
-        egui::Frame::new()
-            .fill(theme::RAISED)
-            .corner_radius(6.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(RichText::new(&u.sample).monospace().size(12.0)).truncate(),
-                )
-                .on_hover_text(&u.sample);
-                ui.label(
-                    theme::muted(format!(
-                        "{} rows, {} spent",
-                        u.count,
-                        theme::inr(u.spent, false)
-                    ))
-                    .size(12.0),
-                );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        fastframe_ui::Input::new(&mut merchant)
-                            .placeholder("Merchant")
-                            .width(130.0),
-                    );
-                    let mut items = vec![(NEW.to_string(), NEW.to_string())];
-                    items.extend(cats.iter().map(|c| (c.clone(), c.clone())));
-                    theme::dropdown(
-                        ui,
-                        ("prompt_cat", &u.suggestion),
-                        &mut p.category,
-                        "Category",
-                        150.0,
-                        items,
-                    );
-                });
-                if p.category.as_deref() == Some(NEW) {
-                    ui.add(
-                        fastframe_ui::Input::new(&mut p.new_category)
-                            .placeholder("Name of the new category")
-                            .width(290.0),
-                    );
-                }
-                ui.add(
-                    fastframe_ui::Input::new(&mut p.tags)
-                        .placeholder("Tags (optional, comma separated)")
-                        .width(290.0),
-                );
-                let category = match p.category.as_deref() {
-                    Some(NEW) => p.new_category.trim().to_string(),
-                    Some(c) => c.to_string(),
-                    None => String::new(),
-                };
-                ui.horizontal(|ui| {
-                    let ready = !merchant.trim().is_empty() && !category.is_empty();
-                    if ui
-                        .add_enabled(ready, fastframe_ui::Button::new("Add rule"))
-                        .clicked()
-                    {
-                        add = Some((
-                            u.suggestion.clone(),
-                            merchant.trim().to_string(),
-                            category,
-                            p.tags.clone(),
-                        ));
-                    }
-                    if ui.add(fastframe_ui::Button::new("Edit regex")).clicked() {
-                        edit = Some(u.clone());
-                    }
-                    if ui.add(fastframe_ui::Button::new("Skip")).clicked() {
-                        skip = Some(u.suggestion.clone());
-                    }
-                });
+    let wide = ui.available_width() > 1000.0;
+    let mut action = None;
+    let mut body = |ui: &mut egui::Ui, app: &mut App| {
+        ui.vertical(|ui| {
+            ui.set_width(if wide {
+                560.0
+            } else {
+                ui.available_width().min(640.0)
             });
-        p.merchant = Some(merchant);
-        ui.add_space(4.0);
-    }
-    if list.len() > app.patterns.shown && ui.add(fastframe_ui::Button::new("Show more")).clicked() {
-        app.patterns.shown += 8;
-    }
-    if let Some(u) = edit {
-        app.patterns.sample = u.sample.clone();
-        app.patterns.regex = u.suggestion.clone();
-        app.patterns.merchant = app
-            .patterns
-            .prompts
-            .get(&u.suggestion)
-            .and_then(|p| p.merchant.clone())
-            .unwrap_or_default();
-    }
-    if let Some(k) = skip {
-        app.patterns.skipped.insert(k);
-    }
-    if let Some((regex, merchant, category, tags)) = add {
-        match app.store.add_pattern(&merchant, &category, &regex) {
-            Ok(_) => {
-                if let Err(e) = add_tags(&app.store, &tags, &regex) {
-                    app.error = Some(e);
-                }
-                app.patterns.prompts.remove(&regex);
-                app.reload();
+            action = top_card(app, ui, &top);
+            // The next groups peek out from under the top one.
+            for (k, next) in list.iter().skip(1).take(2).enumerate() {
+                let shrink = 22.0 * (k as f32 + 1.0);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 26.0),
+                    egui::Sense::hover(),
+                );
+                let rect = rect.shrink2(egui::vec2(shrink, 0.0));
+                let p = ui.painter();
+                p.rect_filled(
+                    rect,
+                    8.0,
+                    theme::RAISED.gamma_multiply(1.0 - 0.25 * k as f32),
+                );
+                p.text(
+                    rect.left_center() + egui::vec2(12.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}  ({} rows)", clip(&next.sample, 40), next.count),
+                    egui::FontId::monospace(11.0),
+                    theme::MUTED,
+                );
             }
-            Err(e) => app.error = Some(format!("{e:?}")),
+        });
+    };
+    if wide {
+        ui.horizontal_top(|ui| {
+            body(ui, app);
+            ui.add_space(16.0);
+            ui.vertical(|ui| rows_panel(app, ui, &top));
+        });
+    } else {
+        body(ui, app);
+        ui.add_space(8.0);
+        rows_panel(app, ui, &top);
+    }
+    apply(app, action);
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n).collect::<String>() + "\u{2026}"
+    }
+}
+
+/// What the top card asked for.
+enum Action {
+    Add {
+        regex: String,
+        merchant: String,
+        category: String,
+        tags: Vec<String>,
+        colors: HashMap<String, String>,
+    },
+    Edit {
+        sample: String,
+        regex: String,
+        merchant: String,
+    },
+    Skip,
+}
+
+fn top_card(app: &mut App, ui: &mut egui::Ui, u: &Unmatched) -> Option<Action> {
+    let key = u.key();
+    let cats = category_names(app);
+    let p = app.patterns.prompts.entry(key.clone()).or_default();
+    let mut merchant = p
+        .merchant
+        .get_or_insert_with(|| core::guess_merchant(&u.sample))
+        .clone();
+    let mut action = None;
+    theme::card(ui, |ui| {
+        let w = ui.available_width();
+        ui.add(egui::Label::new(
+            RichText::new(&u.sample).monospace().size(13.0),
+        ));
+        ui.label(
+            theme::muted(format!(
+                "{} rows, {} {}",
+                u.count,
+                theme::inr(u.total, false),
+                if u.credit { "received" } else { "spent" }
+            ))
+            .size(12.0),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                fastframe_ui::Input::new(&mut merchant)
+                    .placeholder("Label")
+                    .width(150.0),
+            );
+            category_picker(
+                ui,
+                ("prompt_cat", &key),
+                &mut p.category,
+                &cats,
+                (w - 160.0).max(120.0),
+            );
+        });
+        tag_picker(
+            ui,
+            ("prompt_tags", &key),
+            &mut p.tags,
+            &mut p.colors,
+            &app.data,
+            w,
+        );
+        let category = p.category.clone().unwrap_or_default();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let ready = !merchant.trim().is_empty() && !category.trim().is_empty();
+            if ui
+                .add_enabled(ready, theme::primary_button("Add pattern"))
+                .clicked()
+            {
+                action = Some(Action::Add {
+                    regex: u.suggestion.clone(),
+                    merchant: merchant.trim().to_string(),
+                    category: category.trim().to_string(),
+                    tags: p.tags.clone(),
+                    colors: p.colors.clone(),
+                });
+            }
+            if ui.add(fastframe_ui::Button::new("Edit regex")).clicked() {
+                action = Some(Action::Edit {
+                    sample: u.sample.clone(),
+                    regex: u.suggestion.clone(),
+                    merchant: merchant.clone(),
+                });
+            }
+            if ui.add(fastframe_ui::Button::new("Skip")).clicked() {
+                action = Some(Action::Skip);
+            }
+        });
+    });
+    p.merchant = Some(merchant);
+    action
+}
+
+/// Every row of the top group, so the user sees what the pattern would catch.
+fn rows_panel(app: &App, ui: &mut egui::Ui, u: &Unmatched) {
+    let rows: &[usize] = app.patterns.rows_cache.as_ref().map_or(&[], |(_, r)| r);
+    theme::section(ui, &format!("{} rows in this pattern", rows.len()));
+    use fastframe_ui::Column;
+    let columns = [
+        Column::new("date", "Date").width(110.0),
+        Column::new("amount", "Amount").width(130.0).text_right(),
+        Column::new("balance", "Balance").width(130.0).text_right(),
+        Column::new("narration", "Narration").width(260.0).fill(),
+    ];
+    let data = &app.data;
+    theme::table(
+        ui,
+        "stack_rows",
+        &columns,
+        rows.len(),
+        (ui.available_height() - 8.0).max(160.0),
+        |ui, cell| {
+            let t = &data.txs[rows[cell.row]];
+            match cell.column {
+                0 => cell.label(
+                    ui,
+                    theme::num(t.txn.date.format("%d %b %Y").to_string(), None),
+                ),
+                1 => cell.label(
+                    ui,
+                    theme::num(
+                        theme::inr(t.txn.amount, true),
+                        (t.txn.amount > 0).then_some(theme::CREDIT),
+                    ),
+                ),
+                2 => cell.label(
+                    ui,
+                    theme::num(theme::inr(t.txn.balance, false), Some(theme::MUTED)),
+                ),
+                _ => cell.label(ui, t.txn.narration.clone()),
+            };
+        },
+    );
+    let _ = u;
+}
+
+fn apply(app: &mut App, action: Option<Action>) {
+    let Some(action) = action else {
+        return;
+    };
+    let key_of = |app: &App| stack(app).first().map(Unmatched::key);
+    match action {
+        Action::Skip => {
+            if let Some(k) = key_of(app) {
+                app.patterns.next_rank += 1;
+                let r = app.patterns.next_rank;
+                app.patterns.rank.insert(k, r);
+            }
+        }
+        Action::Edit {
+            sample,
+            regex,
+            merchant,
+        } => {
+            app.patterns.form = Form {
+                open: true,
+                sample,
+                regex,
+                merchant,
+                ..Default::default()
+            };
+        }
+        Action::Add {
+            regex,
+            merchant,
+            category,
+            tags,
+            colors,
+        } => {
+            let key = key_of(app);
+            match app.store.add_pattern(&merchant, &category, &regex) {
+                Ok(id) => {
+                    if let Err(e) = save_tags(&app.store, id, &tags, &colors) {
+                        app.error = Some(e);
+                    }
+                    if let Some(k) = key {
+                        app.patterns.prompts.remove(&k);
+                    }
+                    app.patterns.done += 1;
+                    app.reload();
+                }
+                Err(e) => app.error = Some(format!("{e:?}")),
+            }
         }
     }
 }
@@ -500,30 +1456,7 @@ enum ColorAction {
     Clear(String),
 }
 
-/// Every tag with its color. A click on the dot opens the color menu.
-fn tag_list(app: &mut App, ui: &mut egui::Ui) {
-    if app.data.tags.is_empty() {
-        return;
-    }
-    theme::section(ui, "Tags and colors");
-    ui.label(
-        theme::muted("A new tag gets the next unused preset color. Click a dot to change it.")
-            .size(12.0),
-    );
-    let mut action = None;
-    let tags = app.data.tags.clone();
-    for (tag, n) in &tags {
-        ui.horizontal(|ui| {
-            let current = app.data.tag_color(tag);
-            let dot = match current {
-                Some(c) => RichText::new("\u{25CF}").color(c).size(16.0),
-                None => RichText::new("\u{25CB}").color(theme::MUTED).size(16.0),
-            };
-            ui.menu_button(dot, |ui| color_menu(app, ui, tag, current, &mut action));
-            ui.label(tag);
-            ui.label(theme::muted(format!("{n} rows")).size(12.0));
-        });
-    }
+fn apply_color(app: &mut App, action: Option<ColorAction>) {
     match action {
         Some(ColorAction::Set(tag, hex)) => {
             if let Err(e) = app.store.set_tag_color(&tag, &hex) {

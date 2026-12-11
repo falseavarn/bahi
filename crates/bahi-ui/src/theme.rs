@@ -207,6 +207,19 @@ pub fn num(text: String, color: Option<Color32>) -> egui::RichText {
     }
 }
 
+/// A raised panel that fills the width it is given.
+pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(RAISED)
+        .corner_radius(8.0)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
 /// A dropdown over `items`. `None` shows `placeholder` and can be picked again with the clear button.
 pub fn dropdown<T: PartialEq + Clone>(
     ui: &mut egui::Ui,

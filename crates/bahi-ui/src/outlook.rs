@@ -20,7 +20,6 @@ impl Default for State {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Outlook");
     let Some(as_of) = app.data.as_of else {
         ui.add_space(24.0);
         ui.label("Nothing to show yet.");

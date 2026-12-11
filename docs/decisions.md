@@ -161,3 +161,32 @@ It is a git dependency (tag `v0.20.0`), not on crates.io. The README says the AP
 Rejected: a UI rewrite in Slint or Iced (full rewrite, no gain). Only egui plus small crates (less polish, more hand-made widgets).
 Limits: `Input` has no font option, so regex fields use `theme::mono_input` (an egui `TextEdit` in a matching frame). Not yet checked by resizing the window or clicking through every screen.
 The entry "Overview table columns follow the pane width" is superseded: the Overview table is now a FastFrame `Table` with a filling last column.
+
+## 2026-12-12: Patterns screen becomes Categories
+
+Reason: the founder said a pattern is only a rule, and the real subject is categories. The screen groups all patterns (built-in and yours) by category, with a switch to group by pattern, a separate Tags tab and an Unclassified tab for debits and credits. Adding a pattern moved to a dialog (category list, tag multi-select, a color per new tag). The top bar became per screen. Export moved to Accounts.
+Wide windows use `theme::masonry` columns, because one narrow column left most of a 2560 px window empty.
+Rejected: keeping the left form (it took the screen for a rarely used action). Showing the account filter on Categories (patterns do not depend on an account).
+Limit: the tag color choice on the Transactions "Add tag" field is not added yet.
+
+## 2026-12-12: Categories screen tabs, stack and delete prompt
+
+Reason: the founder asked for a Patterns tab instead of a group-by switch, tags that only pick existing patterns, an Unclassified list that works like a stack of tasks, a prompt on every delete, and screen titles in the top bar.
+The stack shows one group at a time. Skip moves it to the back (rank, this session only). The old per-group "N rows" dialog is gone, because the rows of the top group are always shown beside it.
+Rejected: a long list of cards for Unclassified (too much data at once).
+
+## 2026-12-12: Full CRUD for categories, patterns and tags
+
+Reason: the founder asked for create, read, update and delete of all three, with these links: one category has many patterns, a pattern is in one category only, a pattern adds many tags, and a pattern is optional for a tag (needed only for auto-tagging).
+Decision: categories are a table, so an empty category can exist. A pattern has one category or none. A pattern with no category only adds tags. Tags link to patterns in `pattern_tags`. The separate `tag_rules` table is gone: a tag rule is now a tag on a pattern. Version 1 migration keeps old data and writes a `.before-categories` copy of the database first.
+Decision: built-in patterns are stored in the `patterns` table (flag `builtin`), so they can be edited and deleted like yours. Editing one makes it yours. `restore_builtins` adds back any that are missing.
+This supersedes the entry "Built-in rules are not stored, so an app update can improve them". Limit: a later app update does not change a built-in pattern that is already stored. A new built-in pattern is added only when the user presses Restore built-in patterns (and by the migration).
+Decision: deleting a category deletes its patterns (after a prompt that says how many). Renaming a tag to an existing tag merges the two.
+Rejected: keeping built-ins out of the database and adding "overrides" (two sources of truth). Moving patterns to the "no category" state on category delete (hides rows from Unclassified in a confusing way).
+Limit: not yet clicked through by hand: edit and delete confirms, the tag dialog save, the restore button.
+
+## 2026-12-12: Categories tab becomes master and detail
+
+Reason: the card grid showed about 150 repeated Edit and Delete pairs, ragged columns, and regexes louder than labels. At 2560 px it was five dense columns.
+Decision: a category list on the left and the patterns of one category on the right, one column header, quiet rows, Edit and Delete only on hover, category actions in one menu with Delete last. `theme::masonry` was removed because nothing used it.
+Limit: Edit and Delete appear on hover only, so there is no touch or keyboard path yet.

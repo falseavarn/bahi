@@ -41,7 +41,7 @@ impl Screen {
         (Screen::Overview, "Overview", egui::Key::Num1),
         (Screen::Transactions, "Transactions", egui::Key::Num2),
         (Screen::Outlook, "Outlook", egui::Key::Num3),
-        (Screen::Patterns, "Patterns", egui::Key::Num4),
+        (Screen::Patterns, "Categories", egui::Key::Num4),
         (Screen::Accounts, "Accounts", egui::Key::Num5),
     ];
 }
@@ -133,7 +133,11 @@ impl App {
             shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
             overview: Default::default(),
             outlook: Default::default(),
-            patterns: Default::default(),
+            patterns: {
+                let mut p = patterns::State::default();
+                p.dev_hooks();
+                p
+            },
             // Dev only: `BAHI_SELECT=n` selects row n on the Transactions screen.
             transactions: transactions::State::selected(
                 std::env::var("BAHI_SELECT")
@@ -382,17 +386,24 @@ impl App {
         });
     }
 
+    /// The bar follows the screen: filters where they apply, the one action of the screen at the right.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if self.screen != Screen::Accounts {
+            let title = Screen::ALL.iter().find(|s| s.0 == self.screen).map_or("", |s| s.1);
+            ui.heading(title);
+            ui.add_space(12.0);
+            if matches!(self.screen, Screen::Overview | Screen::Transactions | Screen::Outlook) {
                 let items: Vec<_> = self.data.accounts.iter().map(|a| (a.account.id, data::account_name(&a.account))).collect();
                 theme::dropdown(ui, "account_filter", &mut self.account, "All accounts", 240.0, items);
                 ui.add(fastframe_ui::Toggle::new(&mut self.include_transfers, "Count transfers").style(&fastframe_ui::toggle_styles::Checkbox))
                     .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(fastframe_ui::Button::new("Export and backup")).clicked() {
+                let label = (self.screen == Screen::Patterns).then(|| self.patterns.new_label()).flatten();
+                if label.is_some_and(|l| ui.add(theme::primary_button(l)).clicked()) {
+                    self.patterns.open_new();
+                } else if self.screen == Screen::Accounts && ui.add(fastframe_ui::Button::new("Export and backup")).clicked() {
                     self.export.open = true;
                 }
                 if let Some(d) = self.data.as_of {

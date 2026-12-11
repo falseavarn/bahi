@@ -1,6 +1,6 @@
 # Data flow
 
-All of this is built. `pdf::to_text` (PDF and password to text rows), `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category, user rules from SQLite first) runs when rows are loaded. Category and tags are not stored on a row, except hand tags (`txn_tags`) and colors (`tag_colors`). Nothing leaves the computer.
+All of this is built. `pdf::to_text` (PDF and password to text rows), `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category; every stored pattern, yours first, then built-in, built with `Categorizer::from_all`; a tags-only pattern is skipped) runs when rows are loaded. Category and tags are not stored on a row, except hand tags (`txn_tags`) and colors (`tag_colors`). Nothing leaves the computer.
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
   J --> M[App::finish_jobs: Store::import]
   M --> L[Data::load: rows, Categorizer, accounts]
   L --> S[Screens: overview, transactions, outlook, patterns, accounts]
-  S -->|add or delete rule, set label| M2[Store]
+  S -->|create, edit, delete category, pattern or tag; set label| M2[Store]
   M2 --> L
 ```
 
@@ -35,4 +35,8 @@ Store -> `export::collect` (categorize, match own transfers) -> `Report::build` 
 
 ## Tags
 
-Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Rule tags: `tag_rules` -> `TagRules::tags_for(narration)` in `export::collect`. Both reach `Tx::all_tags`, then the screens, reports and exports. A new tag gets a color in `Store::ensure_color` (`tags::suggest_color`), stored in `tag_colors`. A backup carries hand tags (by row key), tag rules and colors.
+Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Pattern tags: `pattern_tags` joined to `patterns` (`Store::tag_rules`) -> `TagRules::tags_for(narration)` in `export::collect`. One pattern can add many tags, and a tag can have no pattern. Both reach `Tx::all_tags`, then the screens, reports and exports. A new tag gets a color in `Store::ensure_color` (`tags::suggest_color`), stored in `tag_colors`. A backup carries categories, patterns with their tags, hand tags (by row key) and colors.
+
+## Categories, patterns, tags (CRUD)
+
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`add_category`, `rename_category`, `delete_category`, `add_pattern`, `update_pattern`, `delete_pattern`, `set_pattern_tags`, `set_tag_patterns`, `create_tag`, `rename_tag`, `delete_tag`) -> SQLite (`categories`, `patterns`, `pattern_tags`, `tag_colors`, `txn_tags`) -> `App::reload` -> `Data::load`. First open of an older database runs `Store::migrate` (version 1).

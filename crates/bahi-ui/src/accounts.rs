@@ -4,7 +4,6 @@ use crate::{App, JobState, theme};
 use eframe::egui::{self, RichText, Sense, Stroke, StrokeKind, vec2};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Accounts");
     ui.add_space(6.0);
     drop_zone(app, ui);
     jobs(app, ui);

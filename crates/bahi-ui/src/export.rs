@@ -102,14 +102,20 @@ impl App {
     fn save(&self, ctx: &egui::Context, kind: Kind) {
         let (name, label, ext) = kind.file();
         let msg = self.export.message.clone();
-        let (accounts, txs, patterns) = (
+        let (accounts, txs, patterns, pattern_tags, categories) = (
             self.data
                 .accounts
                 .iter()
                 .map(|a| a.account.clone())
                 .collect::<Vec<_>>(),
             self.data.txs.clone(),
-            self.data.user_patterns.clone(),
+            self.data.patterns.clone(),
+            self.data.pattern_tags.clone(),
+            self.data
+                .categories
+                .iter()
+                .map(|c| c.0.clone())
+                .collect::<Vec<_>>(),
         );
         let tag_rules = self.data.tag_rules.clone();
         let tag_colors = self.data.tag_colors.clone();
@@ -132,7 +138,9 @@ impl App {
             let input = Input {
                 accounts: &accounts,
                 txs: &txs,
-                user_patterns: &patterns,
+                patterns: &patterns,
+                pattern_tags: &pattern_tags,
+                categories: &categories,
                 tag_rules: &tag_rules,
                 tag_colors: &tag_colors,
                 exclude,
@@ -197,12 +205,26 @@ impl App {
             .show(ctx, &mut open, |ui| {
                 theme::section(ui, "Reports");
                 ui.horizontal(|ui| {
+                    ui.label("Account");
+                    let items: Vec<_> = self
+                        .data
+                        .accounts
+                        .iter()
+                        .map(|a| (a.account.id, crate::data::account_name(&a.account)))
+                        .collect();
+                    theme::dropdown(ui, "export_account", &mut self.account, "All accounts", 240.0, items);
+                });
+                ui.add(
+                    fastframe_ui::Toggle::new(&mut self.include_transfers, "Count transfers")
+                        .style(&fastframe_ui::toggle_styles::Checkbox),
+                );
+                ui.horizontal(|ui| {
                     ui.label("Period");
                     let items: Vec<_> = years.iter().map(|y| (*y, y.to_string())).collect();
                     theme::dropdown(ui, "export_period", &mut self.export.year, "All time", 140.0, items);
                 });
                 ui.label(theme::muted(format!(
-                    "Covers {scope}. Transfers are {}. Change the account or \"Count transfers\" in the top bar.",
+                    "Covers {scope}. Transfers are {}.",
                     if self.include_transfers { "counted" } else { "left out" }
                 )));
                 ui.add_space(6.0);

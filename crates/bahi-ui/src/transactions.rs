@@ -34,7 +34,6 @@ impl State {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Transactions");
     if app.data.txs.is_empty() {
         ui.add_space(24.0);
         ui.label("No transactions yet.");

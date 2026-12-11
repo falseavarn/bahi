@@ -22,7 +22,12 @@ pub struct Data {
     pub accounts: Vec<AccountInfo>,
     /// Every row of every account, newest first.
     pub txs: Vec<Tx>,
-    pub user_patterns: Vec<Pattern>,
+    /// Every pattern, the user's first, then the built-in ones. This is the match order.
+    pub patterns: Vec<Pattern>,
+    /// Every category with its number of patterns.
+    pub categories: Vec<(String, usize)>,
+    /// Tags each pattern adds, by pattern id.
+    pub pattern_tags: std::collections::HashMap<i64, Vec<String>>,
     pub tag_rules: Vec<TagRule>,
     /// Tag to "#RRGGBB".
     pub tag_colors: std::collections::HashMap<String, String>,
@@ -36,8 +41,10 @@ pub struct Data {
 
 impl Data {
     pub fn load(store: &Store) -> Result<Data, String> {
-        let user_patterns = store.patterns().map_err(|e| e.to_string())?;
-        let categorizer = Categorizer::new(&user_patterns)?;
+        let patterns = store.patterns().map_err(|e| e.to_string())?;
+        let categorizer = Categorizer::from_all(&patterns)?;
+        let categories = store.categories().map_err(|e| e.to_string())?;
+        let pattern_tags = store.pattern_tags().map_err(|e| e.to_string())?;
         let tag_rules = store.tag_rules().map_err(|e| e.to_string())?;
         let rules = TagRules::new(&tag_rules)?;
         let (txs, own_moves) = bahi_core::export::collect(store, &categorizer, &rules)?;
@@ -68,7 +75,9 @@ impl Data {
         Ok(Data {
             accounts,
             txs,
-            user_patterns,
+            patterns,
+            categories,
+            pattern_tags,
             tag_rules,
             tag_colors,
             tags,
