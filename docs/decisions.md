@@ -209,3 +209,13 @@ Reason: the founder asked for a tidier sidebar in the VS Code layout with an ico
 Decision: the 184 px text sidebar became a 52 px activity-bar rail. Icons come from `egui-phosphor` 0.15 (Regular, MIT, egui 0.38). The "Bahi" wordmark and the footer hints left the rail; the shortcut and the "stays on this computer" note are tooltips. Accounts uses the wallet icon, because the bank glyph rendered as a blank "0" in this font build.
 Every FastFrame combobox already filters as you type. Placeholders now say "Search ...", matches are highlighted, and an empty result says "No match".
 Limit: icons only, no side panel with sub-items. The shortcut keys are not shown without a hover.
+
+## 2026-12-12: "Where it went" has three views
+
+Reason: the founder asked for more ways to show it, with a toggle. Bars stay the default. Donut and Treemap use eight muted hues (Ember first) and group the rest as a grey "Other", so colors stay readable. Both are drawn with the egui painter, no chart crate. The treemap splits a rectangle in two groups of near equal size, so shapes are not strictly square.
+Limit: the choice is not saved between runs. Colors are by rank, so a category can change color when the ranking changes.
+
+## 2026-12-12: Overview right panel is resizable
+
+Reason: the founder asked for it. The fixed 330 px strip cell became an egui right `Panel` with a drag handle (260 to 760 px, default 330) and a vertical scroll. egui keeps the width while the app runs.
+Replaces the `StripBuilder` layout of that screen. Limit: the width is not saved between runs. Not yet dragged in a live window.
