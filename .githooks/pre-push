@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Refuses a push that adds statements, databases, backups or exports to the remote.
+# Turn on once per clone: git config core.hooksPath .githooks
+# To skip it for one push, after you checked the files: git push --no-verify
+bad='(\.pdf|\.db|\.db-wal|\.db-shm|\.sqlite3?|\.before-categories|\.env)$|(^|/)repo/|(^|/)bahi_backup\.toml$|(^|/)bahi_export'
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r _ local_sha _ remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  if [ "$remote_sha" = "$zero" ]; then range="$local_sha"; else range="$remote_sha..$local_sha"; fi
+  files=$(git log --name-only --pretty=format: "$range" 2>/dev/null | sort -u | grep -E "$bad")
+  if [ -n "$files" ]; then
+    echo "pre-push: these files look like user data. Push stopped:" >&2
+    echo "$files" | sed 's/^/  /' >&2
+    status=1
+  fi
+done
+exit $status
