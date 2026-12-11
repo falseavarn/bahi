@@ -30,3 +30,7 @@ Files: `crates/bahi-ui/src/main.rs` (shell and import jobs), `data.rs` (load), o
 ## Export and backup
 
 Store -> `export::collect` (categorize, match own transfers) -> `Report::build` (sums, projections) -> PDF, HTML, CSV writers. `export::data_toml` and `Store::backup` write TOML straight from the rows. `Store::restore` reads a backup, checks all of it, then adds rows through the same `import` path as a statement, so duplicates are skipped. Nothing leaves the computer.
+
+## Tags
+
+Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Rule tags: `tag_rules` -> `TagRules::tags_for(narration)` in `export::collect`. Both reach `Tx::all_tags`, then the screens, reports and exports.

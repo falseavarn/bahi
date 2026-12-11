@@ -86,6 +86,17 @@ pub fn style(ctx: &egui::Context) {
     });
 }
 
+/// A small filled circle in a tag's color. A tag with no color gets a ring.
+pub fn dot(ui: &mut egui::Ui, color: Option<Color32>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+    match color {
+        Some(c) => ui.painter().circle_filled(rect.center(), 5.0, c),
+        None => ui
+            .painter()
+            .circle_stroke(rect.center(), 4.5, Stroke::new(1.0, MUTED)),
+    };
+}
+
 /// The one filled button on a screen.
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text.to_owned()).color(OBSIDIAN)).fill(EMBER)

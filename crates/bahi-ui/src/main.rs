@@ -136,9 +136,14 @@ impl App {
             picked: Default::default(),
             shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
             overview: Default::default(),
-            transactions: Default::default(),
             outlook: Default::default(),
             patterns: Default::default(),
+            // Dev only: `BAHI_SELECT=n` selects row n on the Transactions screen.
+            transactions: transactions::State::selected(
+                std::env::var("BAHI_SELECT")
+                    .ok()
+                    .and_then(|s| s.parse().ok()),
+            ),
             export: export::State::new(std::env::var_os("BAHI_EXPORT").is_some()),
         })
     }

@@ -125,3 +125,15 @@ PDF is drawn with `pdf_oxide`'s writer, which is already a dependency, so no new
 Reports can be shared, so PDF and HTML mask IDs. The user's own TOML files keep them in full, and the window says so.
 Fonts are passed in by the UI (`Fonts`), so `bahi-core` holds no assets.
 Rejected: Ember on the export buttons (Ember stays for the one primary action on a screen). A CSV with transfers (CSV is "expenses only").
+
+## 2026-12-11: Tags are separate from categories, and auto-tagging has its own rules
+
+Reason: a category answers "what kind of spending" and has one value. A tag answers "for what" and can repeat (team lunch, trip, reimbursable). Putting tags in the pattern rules would tie tagging to the first-match-wins category rule. Tag rules apply on their own, so one row can get many tags.
+Hand tags are stored by row id. A backup stores them by the row key (date, amount, balance, repeat count), as import does, so ids can change on restore.
+Preset tags are suggestions only. No rule or tag is created until the user picks one.
+Rejected: tags on built-in rules (no personal names or purposes belong in built-ins).
+
+## 2026-12-11: Tags get an automatic color, the user can change it
+
+Reason: the founder asked for a suggested color when a tag is made. The store picks it (first unused preset, else the least used), so every path that makes a tag (hand, rule, prompt, restore) behaves the same. A restore sets backed-up colors first, so it does not overwrite them with new suggestions.
+Rejected: no color until the user picks one (tags look the same and the choice is easy to forget). Colors in the PDF tag table (swatches need the row positions, which change at page breaks).
