@@ -219,3 +219,10 @@ Limit: the choice is not saved between runs. Colors are by rank, so a category c
 
 Reason: the founder asked for it. The fixed 330 px strip cell became an egui right `Panel` with a drag handle (260 to 760 px, default 330) and a vertical scroll. egui keeps the width while the app runs.
 Replaces the `StripBuilder` layout of that screen. Limit: the width is not saved between runs. Not yet dragged in a live window.
+
+## 2026-12-12: Splash is a card in a transparent full-size window
+
+Reason: the founder saw the main window land with its top-left corner at the screen center. The old splash was a small window that grew; on Wayland the compositor chooses the position, the app cannot set it, and a resize keeps the top-left corner in place.
+Decision: the window opens at the app size (1280 by 820), borderless and transparent, with the splash card drawn in its middle. Nothing resizes, so the compositor centers it when it maps. This supersedes "the window starts as the small borderless splash and grows into the app window".
+Rejected: calling `center_on_screen` after the grow (no effect on Wayland). A second window for the app (the founder did not want two windows).
+Limits: during the 2 s splash the transparent area still takes mouse clicks. A screen smaller than 1280 by 820 clips the window as before. Not yet seen on a real Wayland desktop after this change.

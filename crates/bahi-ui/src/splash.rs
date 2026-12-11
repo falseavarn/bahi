@@ -1,6 +1,7 @@
-//! Start-up splash: the window starts as a small borderless card with the logo and name while the
-//! database opens on a worker thread. When the data is ready `Boot` turns the same window into the
-//! app window and hands every frame to `App`.
+//! Start-up splash: the window starts borderless and transparent at the size of the app window, with a
+//! small card in its middle showing the logo and name while the database opens on a worker thread.
+//! The window never changes size, so the system keeps it centered on the screen. When the data is
+//! ready `Boot` adds the title bar and hands every frame to `App`.
 
 use crate::{App, data::Data, theme};
 use bahi_core::store::Store;
@@ -12,13 +13,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Size of the splash card inside the transparent window.
+const CARD_W: f32 = 420.0;
+const CARD_H: f32 = 240.0;
+
 // shortcut: fixed minimum so a fast load does not flash, drop it if start-up gets slow.
 const MIN_SHOW: Duration = Duration::from_millis(2000);
 
 enum State {
     Loading(Receiver<Result<(Store, Data), String>>),
-    /// Data is loaded; the window is growing. `Instant` is when the grow was asked for.
-    Ready(Box<App>, Instant),
+    /// Data is loaded and the app draws every frame.
+    Ready(Box<App>),
     Failed(String),
 }
 
@@ -70,13 +75,9 @@ impl Boot {
         match rx.try_recv() {
             Ok(Ok((store, data))) => {
                 let app = App::new(self.db_path.clone(), store, data);
-                self.state = State::Ready(Box::new(app), Instant::now());
+                self.state = State::Ready(Box::new(app));
                 ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1280.0, 820.0)));
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(960.0, 600.0)));
-                if let Some(c) = ViewportCommand::center_on_screen(ctx) {
-                    ctx.send_viewport_cmd(c);
-                }
             }
             Ok(Err(e)) => {
                 // A borderless window cannot be closed, so bring the title bar back.
@@ -92,7 +93,7 @@ impl Boot {
     }
 
     fn card(&self, ui: &mut egui::Ui, status: &str, failed: bool) {
-        let card = ui.max_rect();
+        let card = Rect::from_center_size(ui.max_rect().center(), vec2(CARD_W, CARD_H));
         let p = ui.painter();
         p.rect_filled(card, 10.0, theme::RAISED);
         p.rect_stroke(
@@ -149,19 +150,18 @@ impl Boot {
 }
 
 impl eframe::App for Boot {
+    /// Transparent while the splash shows, so only the card is visible.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        match self.state {
+            State::Ready(_) => visuals.panel_fill.to_normalized_gamma_f32(),
+            _ => [0.0; 4],
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll(&ui.ctx().clone());
         match &mut self.state {
-            // shortcut: wait for the window to reach app size, but not past 1 s if the system ignores it.
-            State::Ready(app, at)
-                if ui.max_rect().width() >= 960.0 || at.elapsed() > Duration::from_secs(1) =>
-            {
-                app.ui(ui, frame)
-            }
-            State::Ready(..) => {
-                self.card(ui, "Loading your data…", false);
-                ui.ctx().request_repaint();
-            }
+            State::Ready(app) => app.ui(ui, frame),
             State::Failed(e) => {
                 let msg = format!("Could not open the data: {e}");
                 self.card(ui, &msg, true);

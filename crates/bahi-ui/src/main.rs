@@ -122,6 +122,8 @@ pub struct App {
     picked: Arc<Mutex<Vec<PathBuf>>>,
     /// Dev only: `BAHI_SHOT=file.ppm` saves one frame and exits. `BAHI_SCREEN=1..5` picks the screen.
     shot: Option<(PathBuf, u32)>,
+    /// The logo in the rail, loaded on the first frame that draws it.
+    logo: Option<egui::TextureHandle>,
     pub overview: overview::State,
     pub transactions: transactions::State,
     pub outlook: outlook::State,
@@ -156,6 +158,7 @@ impl App {
             tx,
             rx,
             picked: Default::default(),
+            logo: None,
             shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
             overview: Default::default(),
             outlook: Default::default(),
@@ -385,7 +388,30 @@ impl App {
     /// A tooltip gives the name and the shortcut. The chosen screen has an Ember bar.
     fn nav(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
+        let logo = self.logo.get_or_insert_with(|| {
+            let icon =
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/bahi-128.png"))
+                    .expect("bahi-128.png is valid");
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ui.ctx()
+                .load_texture("rail-logo", image, egui::TextureOptions::LINEAR)
+        });
+        let size = 32.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(RAIL, size), egui::Sense::click());
+        ui.painter().image(
+            logo.id(),
+            egui::Rect::from_center_size(rect.center(), vec2(size, size)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        if resp.on_hover_text("Bahi. Go to Overview.").clicked() {
+            self.screen = Screen::Overview;
+        }
+        ui.add_space(12.0);
         let last = Screen::ALL.len() - 1;
         for (i, (screen, name, _, icon)) in Screen::ALL.into_iter().enumerate().take(last) {
             self.rail_button(ui, screen, name, icon, i + 1);
@@ -472,9 +498,11 @@ fn main() -> eframe::Result {
         "Bahi",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                // The splash window; `splash::Boot` grows it into the app window.
-                .with_inner_size([420.0, 240.0])
+                // The splash is a card in the middle of this transparent window, so the window
+                // never resizes and stays centered by the system.
+                .with_inner_size([1280.0, 820.0])
                 .with_decorations(false)
+                .with_transparent(true)
                 .with_title("Bahi")
                 .with_icon(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/icon.png"))
