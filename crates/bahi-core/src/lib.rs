@@ -1,6 +1,9 @@
 //! Bahi core: statement model and bank parsers.
 
+pub mod axis;
+pub mod bank;
 pub mod hdfc;
+pub mod idfc;
 pub mod pdf;
 
 use chrono::NaiveDate;
