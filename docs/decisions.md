@@ -105,3 +105,9 @@ Cost: a rare false pair. Add a "not a transfer" override when the UI gets per-ro
 ## 2026-12-11: NEFT and RTGS credits are not person transfers
 
 Reason: the first seed rule `^NEFT` hid salary and broker payouts, so income read as ₹17.6 lakh instead of ₹49.4 lakh over 12 months. Only debits (`^NEFTDR`, `^RTGSDR`) count as person transfers. Found by looking at the Overview screen, not by a test; a test now covers it.
+
+## 2026-12-11: Logo is a monoline ledger with one Ember tie, on the FalseAvarn tile
+
+Reason: matches Folio and Tally (Obsidian tile with 22% corner radius, round-capped strokes, Canvas plus one identity color). The tie is the cloth tie of a bahi-khata.
+Small sizes use a separate file (`bahi-small.svg`, larger mark, smaller radius) because the stroke is under 1 px at 16 px. At 16 px the mark is still faint. Check again if the taskbar looks muddy.
+Rejected: black strokes (the source file) on the tile, because FalseAvarn icons use Canvas on Obsidian.

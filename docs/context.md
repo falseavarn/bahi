@@ -36,8 +36,9 @@ UI (`bahi-ui`, run with `cargo run -p bahi-ui`; database at `$BAHI_DB` or `~/.lo
 * Five screens, Ctrl+1 to 5: Overview (bar chart, period table, categories, month and year projections), Transactions (search, filters, row detail, make a rule from a row), Outlook (recurring charges, balance projection), Patterns (your rules, rule tester, debits no rule matches yet, built-in list), Accounts (drop or choose PDF and TXT files, inline password prompt, account labels). Ctrl+O opens the file dialog.
 * Import runs on a worker thread. The password is held only until the file is read.
 * Look: FalseAvarn dark theme, Ember for the primary button and the current selection only, credits green, debits neutral, Indian digit grouping. Fonts: Inter, Space Grotesk (headings), JetBrains Mono (numbers), copied from Folio with their OFL notices.
+* Icon: `logo.svg` (repo root) is the source mark, drawn by the founder. `crates/bahi-ui/assets/icons/` holds the FalseAvarn-style tile (`bahi.svg`: Obsidian tile, Canvas outline, Ember tie), a bolder `bahi-small.svg` for 16 to 32 px, the mark alone (`mark.svg`), PNGs from 16 to 1024 px, `icon.png` (256 px, used as the window icon) and `bahi.ico` (16, 32, 48, 256). No `.icns` yet.
 * Dev hooks: `BAHI_SHOT=file.ppm` saves one frame and exits, `BAHI_SCREEN=1..5` picks the screen. `crates/bahi-core/examples/seed_db.rs` fills a test database from real PDFs.
 
-Not built: export, per-row category override, light theme, window icon, DESIGN.md (`/impeccable document`), UI tests, packaging.
+Not built: export, per-row category override, light theme, DESIGN.md (`/impeccable document`), UI tests, packaging.
 
 Open: open-source license. Registry and catalog entries.

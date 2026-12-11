@@ -411,7 +411,11 @@ fn main() -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1280.0, 820.0])
                 .with_min_inner_size([960.0, 600.0])
-                .with_title("Bahi"),
+                .with_title("Bahi")
+                .with_icon(
+                    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/icon.png"))
+                        .expect("icon.png is valid"),
+                ),
             ..Default::default()
         },
         Box::new(|cc| {
