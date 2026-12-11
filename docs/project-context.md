@@ -4,7 +4,7 @@
 
 Bahi is a FalseAvarn desktop app that tracks personal expenses. It reads bank statements and stores them on the user's computer. Source: founder request, 2026-12-11.
 
-Status (2026-12-11): planning only. No code exists. The name and color are confirmed (2026-12-11). Status: the HDFC parser and the PDF reader exist.
+Status (2026-12-11): working app, version 0.0.0. Statements from HDFC, Axis and IDFC First import. Patterns, tags, reports, export and backup work. The name and color are confirmed. See `context.md` for the full list and where to resume.
 
 ## Name and color
 
@@ -27,8 +27,8 @@ Status (2026-12-11): planning only. No code exists. The name and color are confi
 
 ## Data boundaries
 
-Planned, not implemented:
-* Bahi owns statements, accounts, transactions, patterns and categories.
+Built:
+* Bahi owns statements, accounts, transactions, patterns, categories, tags, tag rules and tag colors.
 * Bahi stores data on the user's computer. It sends nothing to FalseAvarn.
 * Amounts are integer paise. Currency is INR first.
 * No other app consumes Bahi data. The Budget tracker may read spending totals later. No contract exists.
@@ -40,8 +40,8 @@ Bahi has a UI. The FalseAvarn design system applies. Bahi uses `egui`, as Folio 
 ## Open decisions
 
 * Statement parsers and sample files must not contain real personal data.
-* Statement layouts per bank. Start with one bank that the founder names.
-* Whether to encrypt the database. The statement password must never be stored.
+* More banks. Three exist (HDFC, Axis, IDFC First). Each new bank needs one parser that reconciles.
+* Whether to encrypt the database (it is not encrypted now). The statement password must never be stored. A backup file has full account numbers and is not encrypted.
 * Privacy Policy section for Bahi on falseavarn.com. It must exist before release.
 
 ## Sample statements
@@ -66,5 +66,5 @@ Consequences:
 ## Layers
 
 * `bahi-core`: model, parsers, patterns, storage, reports. No UI code.
-* `bahi-ui` (planned): `egui` screens. It calls core and holds no business logic.
+* `bahi-ui`: `egui` screens. It calls core and holds no business logic.
 * UI work needs these skills first: `impeccable`, `frontend-design:frontend-design`, `ui-ux-pro-max`.

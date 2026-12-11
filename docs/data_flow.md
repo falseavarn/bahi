@@ -1,6 +1,6 @@
 # Data flow
 
-Built: `pdf::to_text` (PDF and password to text rows) `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category, user rules from SQLite first) is built; nothing stores its result. Everything else is planned.
+All of this is built. `pdf::to_text` (PDF and password to text rows), `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category, user rules from SQLite first) runs when rows are loaded. Category and tags are not stored on a row, except hand tags (`txn_tags`) and colors (`tag_colors`). Nothing leaves the computer.
 
 ```mermaid
 flowchart LR
@@ -33,4 +33,4 @@ Store -> `export::collect` (categorize, match own transfers) -> `Report::build` 
 
 ## Tags
 
-Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Rule tags: `tag_rules` -> `TagRules::tags_for(narration)` in `export::collect`. Both reach `Tx::all_tags`, then the screens, reports and exports.
+Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Rule tags: `tag_rules` -> `TagRules::tags_for(narration)` in `export::collect`. Both reach `Tx::all_tags`, then the screens, reports and exports. A new tag gets a color in `Store::ensure_color` (`tags::suggest_color`), stored in `tag_colors`. A backup carries hand tags (by row key), tag rules and colors.
