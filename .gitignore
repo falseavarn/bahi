@@ -4,3 +4,13 @@ repo/
 target/
 *.db
 dist/
+
+# User data and local output: never commit
+*.db-wal
+*.db-shm
+*.db.before-*
+*.before-categories
+bahi_backup.toml
+bahi_export*
+stage/
+.env
