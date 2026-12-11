@@ -33,6 +33,51 @@ pub fn seed() -> Vec<Pattern> {
         .collect()
 }
 
+/// Every category a rule can give, sorted: the user's first, with the built-in ones.
+pub fn categories(user: &[Pattern]) -> Vec<String> {
+    let mut v: Vec<String> = user
+        .iter()
+        .map(|p| p.category.clone())
+        .chain(seed().into_iter().map(|p| p.category))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A first guess at the merchant name for a narration no rule knows: the first part of the
+/// narration that has real letters, without bank words like UPI or NEFT, in title case.
+pub fn guess_merchant(narration: &str) -> String {
+    const NOISE: [&str; 12] = [
+        "UPI", "IMPS", "NEFT", "RTGS", "POS", "ECOM", "P2A", "P2M", "ACH", "ATM", "PAID", "VIA",
+    ];
+    narration
+        .split(['/', '-', '@', ':'])
+        .map(str::trim)
+        .find(|part| {
+            let letters = part.chars().filter(|c| c.is_alphabetic()).count();
+            letters >= 3
+                && part
+                    .split_whitespace()
+                    .any(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+                && part.chars().filter(|c| c.is_ascii_digit()).count() <= letters
+                && !NOISE.contains(&part.to_uppercase().as_str())
+        })
+        .map(|part| {
+            part.split_whitespace()
+                .take(3)
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next().map_or(String::new(), |f| {
+                        f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
 pub fn normalize(narration: &str) -> String {
     narration
         .chars()
@@ -101,6 +146,23 @@ mod tests {
             .unwrap()
             .categorize(narration)
             .map(|p| p.merchant.clone())
+    }
+
+    #[test]
+    fn merchant_guess_skips_bank_words() {
+        assert_eq!(
+            guess_merchant("UPI-RAMESH KUMAR STORES-RAMESH@YBL-1234"),
+            "Ramesh Kumar Stores"
+        );
+        assert_eq!(
+            guess_merchant("UPI/P2A/4567890123/Anil Traders/HDFC"),
+            "Anil Traders"
+        );
+        assert_eq!(guess_merchant("1234567890"), "");
+        assert_eq!(
+            guess_merchant("ACH D- HDFC BANK LTD-483203304"),
+            "Hdfc Bank Ltd"
+        );
     }
 
     #[test]

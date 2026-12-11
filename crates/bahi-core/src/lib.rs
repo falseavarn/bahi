@@ -10,6 +10,7 @@ pub mod patterns;
 pub mod pdf;
 pub mod reports;
 pub mod store;
+pub mod tags;
 pub mod transfers;
 
 use chrono::NaiveDate;

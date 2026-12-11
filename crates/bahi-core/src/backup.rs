@@ -27,6 +27,10 @@ pub struct Backup {
     pub accounts: Vec<AccountData>,
     #[serde(default)]
     pub patterns: Vec<PatternData>,
+    #[serde(default)]
+    pub tag_rules: Vec<TagRuleData>,
+    #[serde(default)]
+    pub tag_colors: Vec<TagColorData>,
 }
 
 /// Totals for the data export. A restore ignores them.
@@ -68,6 +72,12 @@ pub struct TxnData {
     pub merchant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Tags added by hand. A restore brings them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Tags that tag rules gave the row. A restore ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,12 +87,28 @@ pub struct PatternData {
     pub regex: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TagRuleData {
+    pub tag: String,
+    pub regex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TagColorData {
+    pub tag: String,
+    /// "#RRGGBB"
+    pub color: String,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Restored {
     pub accounts: usize,
     pub added: usize,
     pub skipped: usize,
     pub patterns_added: usize,
+    pub tag_rules_added: usize,
+    pub tags_added: usize,
+    pub tag_colors_added: usize,
 }
 
 impl Backup {
@@ -94,6 +120,8 @@ impl Backup {
             summary: None,
             accounts: vec![],
             patterns: vec![],
+            tag_rules: vec![],
+            tag_colors: vec![],
         }
     }
 
@@ -121,12 +149,13 @@ impl Store {
     pub fn backup(&self, today: NaiveDate) -> Result<Backup, String> {
         let e = |e: rusqlite::Error| e.to_string();
         let mut b = Backup::new(today);
+        let manual = self.manual_tags().map_err(e)?;
         for a in self.accounts().map_err(e)? {
             let transactions = self
-                .txns(a.id)
+                .txns_with_ids(a.id)
                 .map_err(e)?
                 .into_iter()
-                .map(|t| TxnData {
+                .map(|(id, t)| TxnData {
                     date: t.date.to_string(),
                     narration: t.narration,
                     reference: t.reference,
@@ -134,6 +163,8 @@ impl Store {
                     balance: t.balance,
                     merchant: None,
                     category: None,
+                    tags: manual.get(&id).cloned().unwrap_or_default(),
+                    auto_tags: vec![],
                 })
                 .collect();
             b.accounts.push(AccountData {
@@ -154,6 +185,23 @@ impl Store {
                 regex: p.regex,
             })
             .collect();
+        b.tag_rules = self
+            .tag_rules()
+            .map_err(e)?
+            .into_iter()
+            .map(|r| TagRuleData {
+                tag: r.tag,
+                regex: r.regex,
+            })
+            .collect();
+        let mut colors: Vec<TagColorData> = self
+            .tag_colors()
+            .map_err(e)?
+            .into_iter()
+            .map(|(tag, color)| TagColorData { tag, color })
+            .collect();
+        colors.sort_by(|a, b| a.tag.cmp(&b.tag));
+        b.tag_colors = colors;
         Ok(b)
     }
 
@@ -185,7 +233,36 @@ impl Store {
                 .map_err(|m| format!("bad pattern \"{}\": {m}", p.merchant))?;
         }
 
+        for a in &b.accounts {
+            for t in a.transactions.iter().flat_map(|t| &t.tags) {
+                crate::tags::normalize(t)
+                    .ok_or_else(|| format!("bad tag \"{t}\" in the backup"))?;
+            }
+        }
+        for r in &b.tag_rules {
+            crate::tags::normalize(&r.tag)
+                .ok_or_else(|| format!("bad tag \"{}\" in the backup", r.tag))?;
+            crate::patterns::validate(&r.regex)
+                .map_err(|m| format!("bad tag rule \"{}\": {m}", r.tag))?;
+        }
+
+        for c in &b.tag_colors {
+            crate::tags::normalize(&c.tag)
+                .ok_or_else(|| format!("bad tag \"{}\" in the backup", c.tag))?;
+            crate::tags::parse_color(&c.color)
+                .ok_or_else(|| format!("bad color \"{}\" in the backup", c.color))?;
+        }
+
         let mut out = Restored::default();
+        // A color the user already chose here is kept.
+        let have = self.tag_colors().map_err(e)?;
+        for c in &b.tag_colors {
+            let tag = crate::tags::normalize(&c.tag).unwrap_or_default();
+            if !have.contains_key(&tag) {
+                self.set_tag_color(&tag, &c.color)?;
+                out.tag_colors_added += 1;
+            }
+        }
         for (bank, a, txns) in parsed {
             let (opening, closing) = match (txns.first(), txns.last()) {
                 (Some(f), Some(l)) => (f.balance - f.amount, l.balance),
@@ -199,6 +276,32 @@ impl Store {
                 txns,
             };
             let r = self.import(bank, &s, "backup").map_err(e)?;
+            // Tags go by the same key `import` used: date, amount, balance and the repeat count.
+            let mut seen: std::collections::HashMap<(NaiveDate, i64, i64), i64> =
+                Default::default();
+            for (t, data) in s.txns.iter().zip(&a.transactions) {
+                let nth = seen
+                    .entry((t.date, t.amount, t.balance))
+                    .and_modify(|n| *n += 1)
+                    .or_insert(0);
+                if data.tags.is_empty() {
+                    continue;
+                }
+                if let Some(id) = self.find_txn(r.account_id, t, *nth).map_err(e)? {
+                    let have = self
+                        .manual_tags()
+                        .map_err(e)?
+                        .remove(&id)
+                        .unwrap_or_default();
+                    for tag in &data.tags {
+                        let tag = crate::tags::normalize(tag).unwrap_or_default();
+                        if !have.contains(&tag) {
+                            self.add_tag(id, &tag)?;
+                            out.tags_added += 1;
+                        }
+                    }
+                }
+            }
             out.accounts += 1;
             out.added += r.added;
             out.skipped += r.skipped;
@@ -224,6 +327,14 @@ impl Store {
                 self.add_pattern(&p.merchant, &p.category, &p.regex)
                     .map_err(|e| format!("{e:?}"))?;
                 out.patterns_added += 1;
+            }
+        }
+        let have = self.tag_rules().map_err(e)?;
+        for r in &b.tag_rules {
+            let tag = crate::tags::normalize(&r.tag).unwrap_or_default();
+            if !have.iter().any(|h| h.tag == tag && h.regex == r.regex) {
+                self.add_tag_rule(&tag, &r.regex)?;
+                out.tag_rules_added += 1;
             }
         }
         Ok(out)
@@ -265,6 +376,11 @@ mod tests {
         let id = s.accounts().unwrap()[0].id;
         s.set_label(id, "Salary").unwrap();
         s.add_pattern("Mine", "Fun", "MINE\\d+").unwrap();
+        s.add_tag_rule("Team Lunch", "SWIGGY").unwrap();
+        s.set_tag_color("Team Lunch", "#f4623a").unwrap();
+        let ids = s.txns_with_ids(id).unwrap();
+        // Tag the second of the two identical rows, to prove the repeat counter is honoured.
+        s.add_tag(ids[3].0, "office").unwrap();
         s
     }
 
@@ -291,6 +407,10 @@ mod tests {
         s.restore(&b).unwrap();
         let r = s.restore(&b).unwrap();
         assert_eq!((r.added, r.skipped, r.patterns_added), (0, 5, 0));
+        assert_eq!(
+            (r.tag_rules_added, r.tags_added, r.tag_colors_added),
+            (0, 0, 0)
+        );
     }
 
     #[test]

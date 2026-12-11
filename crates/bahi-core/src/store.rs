@@ -4,6 +4,7 @@ use crate::{
     Statement, Txn,
     bank::Bank,
     patterns::{self, Pattern},
+    tags::{self, TagRule},
 };
 use chrono::NaiveDate;
 use rusqlite::{Connection, params};
@@ -60,6 +61,20 @@ CREATE TABLE IF NOT EXISTS patterns (
     merchant TEXT NOT NULL,
     category TEXT NOT NULL,
     regex    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tag_rules (
+    id    INTEGER PRIMARY KEY,
+    tag   TEXT NOT NULL,
+    regex TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tag_colors (
+    tag   TEXT PRIMARY KEY,
+    color TEXT NOT NULL -- #RRGGBB
+);
+CREATE TABLE IF NOT EXISTS txn_tags (
+    txn_id INTEGER NOT NULL REFERENCES txns(id) ON DELETE CASCADE,
+    tag    TEXT NOT NULL,
+    PRIMARY KEY (txn_id, tag)
 );
 CREATE TABLE IF NOT EXISTS imports (
     id         INTEGER PRIMARY KEY,
@@ -194,6 +209,150 @@ impl Store {
             "UPDATE accounts SET label = ?2 WHERE id = ?1",
             params![account_id, label],
         )?;
+        Ok(())
+    }
+
+    /// The same rows as `txns`, each with its database id (tags are kept by id).
+    pub fn txns_with_ids(&self, account_id: i64) -> Result<Vec<(i64, Txn)>> {
+        let mut q = self.0.prepare(
+            "SELECT id, date, narration, reference, amount, balance FROM txns WHERE account_id = ?1 ORDER BY date, id",
+        )?;
+        q.query_map([account_id], |r| {
+            let date: String = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                Txn {
+                    date: NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    narration: r.get(2)?,
+                    reference: r.get(3)?,
+                    amount: r.get(4)?,
+                    balance: r.get(5)?,
+                },
+            ))
+        })?
+        .collect()
+    }
+
+    /// The id of a row, by the key that makes a row unique inside its account.
+    pub(crate) fn find_txn(&self, account_id: i64, t: &Txn, nth: i64) -> Result<Option<i64>> {
+        match self.0.query_row(
+            "SELECT id FROM txns WHERE account_id = ?1 AND date = ?2 AND amount = ?3 AND balance = ?4 AND nth = ?5",
+            params![account_id, t.date.to_string(), t.amount, t.balance, nth],
+            |r| r.get(0),
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Tags added by hand, by row id. Tags from rules are not stored.
+    pub fn manual_tags(&self) -> Result<HashMap<i64, Vec<String>>> {
+        let mut q = self
+            .0
+            .prepare("SELECT txn_id, tag FROM txn_tags ORDER BY tag")?;
+        let mut m: HashMap<i64, Vec<String>> = HashMap::new();
+        for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, tag) = r?;
+            m.entry(id).or_default().push(tag);
+        }
+        Ok(m)
+    }
+
+    /// Add a tag to a row. The tag is cleaned first. A tag the row has already is not added twice.
+    pub fn add_tag(&self, txn_id: i64, tag: &str) -> std::result::Result<(), String> {
+        let tag = tags::normalize(tag)
+            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+        self.0
+            .execute(
+                "INSERT INTO txn_tags (txn_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![txn_id, tag],
+            )
+            .map_err(|e| e.to_string())?;
+        self.ensure_color(&tag).map_err(|e| e.to_string())
+    }
+
+    /// A tag with no color gets the next unused preset, so a new tag is never plain.
+    /// The user can change it.
+    fn ensure_color(&self, tag: &str) -> Result<()> {
+        let colors = self.tag_colors()?;
+        if !colors.contains_key(tag) {
+            let used: Vec<String> = colors.into_values().collect();
+            self.0.execute(
+                "INSERT INTO tag_colors (tag, color) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![tag, tags::suggest_color(&used)],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_tag(&self, txn_id: i64, tag: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM txn_tags WHERE txn_id = ?1 AND tag = ?2",
+            params![txn_id, tag],
+        )?;
+        Ok(())
+    }
+
+    /// Color of each tag that has one, as "#RRGGBB".
+    pub fn tag_colors(&self) -> Result<HashMap<String, String>> {
+        let mut q = self.0.prepare("SELECT tag, color FROM tag_colors")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Give a tag a color. The color replaces an earlier one.
+    pub fn set_tag_color(&self, tag: &str, color: &str) -> std::result::Result<(), String> {
+        let tag = tags::normalize(tag).ok_or("That is not a tag.")?;
+        let color = tags::hex(tags::parse_color(color).ok_or("A color looks like #F4623A.")?);
+        self.0
+            .execute(
+                "INSERT INTO tag_colors (tag, color) VALUES (?1, ?2) ON CONFLICT (tag) DO UPDATE SET color = ?2",
+                params![tag, color],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn clear_tag_color(&self, tag: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM tag_colors WHERE tag = ?1", [tag])?;
+        Ok(())
+    }
+
+    pub fn tag_rules(&self) -> Result<Vec<TagRule>> {
+        let mut q = self
+            .0
+            .prepare("SELECT id, tag, regex FROM tag_rules ORDER BY id")?;
+        q.query_map([], |r| {
+            Ok(TagRule {
+                id: r.get(0)?,
+                tag: r.get(1)?,
+                regex: r.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Rows whose narration matches the regex get the tag, from now on and for old rows too.
+    pub fn add_tag_rule(&self, tag: &str, regex: &str) -> std::result::Result<i64, String> {
+        let tag = tags::normalize(tag)
+            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+        patterns::validate(regex)?;
+        self.0
+            .execute(
+                "INSERT INTO tag_rules (tag, regex) VALUES (?1, ?2)",
+                params![tag, regex],
+            )
+            .map_err(|e| e.to_string())?;
+        let id = self.0.last_insert_rowid();
+        self.ensure_color(&tag).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn delete_tag_rule(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM tag_rules WHERE id = ?1", [id])?;
         Ok(())
     }
 
