@@ -225,6 +225,25 @@ pub fn dropdown<T: PartialEq + Clone>(
     );
 }
 
+/// A single-line field in the mono face, framed like a FastFrame `Input` (it has no font option).
+pub fn mono_input(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    egui::Frame::new()
+        .fill(SUNK)
+        .stroke(Stroke::new(1.0, ACTIVE))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(egui::RichText::new(hint).monospace())
+                    .desired_width(width - 22.0),
+            )
+        })
+        .inner
+}
+
 /// A strip of joined buttons, one selected: the segmented control for a small enum.
 pub fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
     use fastframe_ui::{Button, ButtonGroup, button_styles};
@@ -236,7 +255,15 @@ pub fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[
     ui.add(
         ButtonGroup::new()
             .style(&button_styles::Outline)
-            .buttons(options.iter().map(|o| Button::new(o.1)))
+            .buttons(options.iter().map(|o| {
+                let b = Button::new(o.1);
+                // Ember marks the current choice only.
+                if o.0 == *value {
+                    b.tint(fastframe_ui::Tint::Primary)
+                } else {
+                    b
+                }
+            }))
             .selection(&mut selected),
     );
     if let Some(&i) = selected.first() {

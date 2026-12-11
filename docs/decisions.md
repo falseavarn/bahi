@@ -159,5 +159,5 @@ Limit: a long amount can be cut off in a narrow window. Not yet checked by resiz
 Reason: the founder wants ready-made, themed components. FastFrame is MIT, targets egui 0.38 (same as Bahi) and needs no egui or winit fork. `theme::look` maps the FalseAvarn colors onto it with `Colors::from_base`, so Ember stays the accent.
 It is a git dependency (tag `v0.20.0`), not on crates.io. The README says the API can change. Pin the tag and read the changelog before a bump.
 Rejected: a UI rewrite in Slint or Iced (full rewrite, no gain). Only egui plus small crates (less polish, more hand-made widgets).
-Limits: regex fields lost the mono font. Selected segments are grey, not Ember. Not yet checked by resizing the window or clicking through every screen.
+Limits: `Input` has no font option, so regex fields use `theme::mono_input` (an egui `TextEdit` in a matching frame). Not yet checked by resizing the window or clicking through every screen.
 The entry "Overview table columns follow the pane width" is superseded: the Overview table is now a FastFrame `Table` with a filling last column.

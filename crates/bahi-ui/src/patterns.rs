@@ -133,11 +133,7 @@ fn form(app: &mut App, ui: &mut egui::Ui) {
             );
             ui.end_row();
             ui.label(theme::muted("Regex"));
-            ui.add(
-                fastframe_ui::Input::new(&mut s.regex)
-                    .placeholder("JANESMITH")
-                    .width(280.0),
-            );
+            theme::mono_input(ui, &mut s.regex, "JANESMITH", 280.0);
             ui.end_row();
             ui.label(theme::muted("Also tag with"));
             ui.add(
@@ -313,14 +309,10 @@ fn tag_rules(app: &mut App, ui: &mut egui::Ui) {
                 .placeholder("Tag")
                 .width(130.0),
         );
-        ui.add(
-            fastframe_ui::Input::new(&mut s.tag_regex)
-                .placeholder("Regex, like SWIGGY")
-                .width(180.0),
-        );
+        theme::mono_input(ui, &mut s.tag_regex, "Regex, like SWIGGY", 180.0);
         let ready = !s.tag_name.trim().is_empty() && !s.tag_regex.is_empty();
         add = ui
-            .add_enabled(ready, egui::Button::new("Add tag rule"))
+            .add_enabled(ready, fastframe_ui::Button::new("Add tag rule"))
             .clicked();
     });
     if add {
@@ -451,7 +443,7 @@ fn not_matched(app: &mut App, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     let ready = !merchant.trim().is_empty() && !category.is_empty();
                     if ui
-                        .add_enabled(ready, egui::Button::new("Add rule"))
+                        .add_enabled(ready, fastframe_ui::Button::new("Add rule"))
                         .clicked()
                     {
                         add = Some((
