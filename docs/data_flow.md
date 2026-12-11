@@ -1,0 +1,28 @@
+# Data flow
+
+Built: `pdf::to_text` (PDF and password to text rows) `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category, user rules from SQLite first) is built; nothing stores its result. Everything else is planned.
+
+```mermaid
+flowchart LR
+  F[PDF or TXT statement] -->|password if needed| P[Parser]
+  P --> A[Account by customer ID]
+  P --> T[Transactions]
+  R[Regex patterns] --> C[Categorizer]
+  T --> C
+  C --> DB[(Local SQLite)]
+  DB --> V[Breakdowns and projections]
+```
+
+## UI (built)
+
+```mermaid
+flowchart LR
+  U[User: drop or choose file] --> J[Worker thread: pdf::to_text and bank::parse_any]
+  J --> M[App::finish_jobs: Store::import]
+  M --> L[Data::load: rows, Categorizer, accounts]
+  L --> S[Screens: overview, transactions, outlook, patterns, accounts]
+  S -->|add or delete rule, set label| M2[Store]
+  M2 --> L
+```
+
+Files: `crates/bahi-ui/src/main.rs` (shell and import jobs), `data.rs` (load), one file per screen.

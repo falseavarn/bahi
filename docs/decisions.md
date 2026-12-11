@@ -1,0 +1,107 @@
+# Decisions
+
+## 2026-12-11: Name Bahi, color Ember `#F4623A` (proposed)
+
+Reason: Bahi comes from "bahi-khata", the traditional Indian account book. No other app uses it. Founder chose it on 2026-12-11. Ember is far from the colors in use (Prism, Dawn, Iris, Radish, Moss, Obsidian).
+Rejected: Kharcha and Hisaab (founder asked for other names), Paisa, Rokad, Khata, Lekha, Ledger (used in the catalog), Tally (used by the group-split app), Indigo `#5B7CFA` (too near Iris and Prism).
+Status: name chosen. Color Ember still needs confirmation.
+
+## 2026-12-11: UI toolkit is egui; the app is open source
+
+Reason: founder instruction. egui matches Folio.
+Rejected: Tauri.
+Open: the license.
+
+## 2026-12-11: Color Ember confirmed
+
+Reason: founder confirmation.
+
+## 2026-12-11: Direction comes from the balance change
+
+Reason: the HDFC text has two amount columns, and the text layout can lose the column. The balance change always shows debit or credit. It also catches missed rows.
+Rejected: read the column by position.
+
+## 2026-12-11: Parsers take text, not PDF
+
+Reason: keeps parsers testable and small. The PDF crate is still open.
+
+## 2026-12-11: Two layers, core and UI
+
+Reason: founder instruction. `bahi-core` holds the model, parsers, patterns, storage and reports. It has no UI code. A second crate (`bahi-ui`, egui) holds the screens and calls core. Not yet created.
+Rule for UI work: load the skills `impeccable`, `frontend-design:frontend-design` and `ui-ux-pro-max` before any UI change.
+
+## 2026-12-11: Use pdf_oxide to read PDFs
+
+Reason: pure Rust, MIT or Apache-2.0, opens password PDFs, and gives span positions. It gave the same 946 reconciled rows as `pdftotext` on the HDFC file. Needs no native library, so an open-source desktop build stays simple.
+Rejected: `pdftotext` (external program), `pdfium-render` (needs a native library). `lopdf` and `pdf-extract` were not tested, because `pdf_oxide` met all needs.
+
+## 2026-12-11: One parser per bank, shared row check
+
+Reason: layouts differ (narration above, below or around the date line; date formats; amount grouping). The balance-change check and the closing-balance check are the same for every bank, so they live in `lib.rs`.
+Rejected: one generic table parser. It would need per-bank rules anyway and would hide row errors.
+
+## 2026-12-11: IDFC First wrapped narration joins with no space
+
+Reason: the bank breaks words across lines (for example "S" and "BIN"). A space would split words.
+Cost: a narration can lose a real space. Patterns must not depend on one.
+
+## 2026-12-11: Detect the bank from header text only
+
+Reason: narrations can name other banks (an Axis row can say "HDFC"). Each bank has header text that the others lack. No match or two matches gives an error, never a guess.
+
+## 2026-12-11: Row key is account, date, amount, balance and repeat number
+
+Reason: monthly and yearly statements overlap, so a re-import must add nothing. A first key without the repeat number dropped 2 real HDFC rows and 2 real IDFC First rows. A debit, a refund and the same debit again on one day share date, amount and balance.
+Rejected: key with narration (wrapped text differs between layouts), key with reference (Axis and IDFC First have none).
+Note: inserts use `ON CONFLICT DO NOTHING`. `OR IGNORE` also hides NOT NULL errors, and it did hide one while this was built.
+
+## 2026-12-11: Account is unique by bank, customer ID and account number
+
+Reason: founder wants the customer ID as the key for a bank account. One customer can hold several accounts in one bank, so the account number is part of the key.
+
+## 2026-12-11: Match patterns on capitals with spaces removed
+
+Reason: IDFC First and HDFC break words across lines ("PAID VIA CR ED", "CRE D"). Matching on the plain text would miss them. Patterns are written without spaces.
+Rejected: fix the spacing when parsing. The parsers cannot know where a real space was.
+
+## 2026-12-11: Built-in rules live in the app, user rules live in the database
+
+Reason: an app update can improve built-in rules without touching user data. User rules come first, so the user can override a built-in rule.
+Rejected: copy the built-in rules into the database at first start. Updates would need a merge.
+
+## 2026-12-11: Built-in rules hold no personal names
+
+Reason: the app is open source. Rules cover merchants only. A person, a landlord or an employer is a user rule.
+
+## 2026-12-11: Category is computed, not stored on the row
+
+Reason: changing a rule then fixes all old rows with no migration. About 1000 rows a year is fast to match.
+Cost: no per-row override. Add a row-override table when the UI needs it.
+
+## 2026-12-11: UI is an Operate surface in the FalseAvarn dark language
+
+Reason: power user, dense data, daily use. One face per role (Inter text, JetBrains Mono numbers, Space Grotesk for screen titles). Ember only on the primary button and the current selection. Credits green with a plus sign, debits neutral with a minus sign.
+Rejected: web-style glassmorphism dashboard (suggested by the UI search for "finance dashboard"), a hero metric strip, cards for each panel.
+
+## 2026-12-11: Import runs on a worker thread, store writes on the UI thread
+
+Reason: a year of HDFC PDF takes about a second to read. `Store` is not shared across threads.
+
+## 2026-12-11: Rules are tested in the form, and the unmatched list suggests regexes
+
+Reason: power users write regex. Seeing "this matches the sample" and "today it is X" avoids a bad rule. `patterns::suggest` in core builds the starting regex.
+
+## 2026-12-11: Dev screenshot hook in the app
+
+Reason: lets the screens be checked without a screenshot tool on Wayland. Env vars only, no UI.
+Cost: about 20 lines in `main.rs`. Remove when UI tests exist.
+
+## 2026-12-11: Match own-account moves by amount and date, not by narration
+
+Reason: banks word the two sides differently, and some say nothing about the other account. Equal amount, opposite sign, different account, within 2 days is reliable once merchant-categorized rows are left out. On the founder's data it moved about ₹10 lakh out of Uncategorized.
+Rejected: matching on account numbers or names in the narration (rarely present). A review step for each pair (too much work for a first cut; the Transactions screen shows the matches).
+Cost: a rare false pair. Add a "not a transfer" override when the UI gets per-row overrides.
+
+## 2026-12-11: NEFT and RTGS credits are not person transfers
+
+Reason: the first seed rule `^NEFT` hid salary and broker payouts, so income read as ₹17.6 lakh instead of ₹49.4 lakh over 12 months. Only debits (`^NEFTDR`, `^RTGSDR`) count as person transfers. Found by looking at the Overview screen, not by a test; a test now covers it.
