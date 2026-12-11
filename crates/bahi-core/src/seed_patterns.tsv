@@ -1,0 +1,113 @@
+# merchant<TAB>category<TAB>regex. First match wins, so put specific rules first.
+# The regex runs on the narration in capitals with all spaces removed (banks break words across lines).
+Swiggy Instamart	Groceries	INSTAMART
+Swiggy	Food	SWIGGY
+Zomato	Food	ZOMATO|ETERNAL
+EatSure	Food	EATSURE|REBELFOODS|FAASOS|BEHROUZ
+Domino's	Food	DOMINOS|JUBILANTFOOD
+McDonald's	Food	MCDONALD|HARDCASTLE
+KFC	Food	KFC|DEVYANI
+Burger King	Food	BURGERKING
+Pizza Hut	Food	PIZZAHUT
+Starbucks	Food	STARBUCKS
+Chaayos	Food	CHAAYOS
+Subway	Food	SUBWAY
+Blinkit	Groceries	BLINKIT|GROFERS
+Zepto	Groceries	ZEPTO|KIRANAKART
+BigBasket	Groceries	BIGBASKET|INNOVATIVERETAIL
+DMart	Groceries	DMART|AVENUESUPERMARTS
+JioMart	Groceries	JIOMART
+Reliance Retail	Groceries	RELIANCERETAIL|RELIANCEFRESH|SMARTBAZAAR
+More Retail	Groceries	MORERETAIL|MOREMEGASTORE
+Nature's Basket	Groceries	NATURESBASKET
+Milkbasket	Groceries	MILKBASKET
+Amazon Prime	Subscriptions	AMAZONPRIME|PRIMEVIDEO
+Amazon	Shopping	AMAZON|AMZN
+Flipkart	Shopping	FLIPKART|FKRT
+Myntra	Shopping	MYNTRA
+Ajio	Shopping	AJIO
+Meesho	Shopping	MEESHO
+Nykaa	Shopping	NYKAA
+Tata CLiQ	Shopping	TATACLIQ
+Decathlon	Shopping	DECATHLON
+IKEA	Shopping	IKEA
+Croma	Shopping	CROMA
+Lenskart	Shopping	LENSKART
+FirstCry	Shopping	FIRSTCRY
+Delhivery	Shopping	DELHIVERY
+Urban Company	Services	URBANCLAP|URBANCOMPANY
+Uber	Travel	UBER
+Ola	Travel	OLACABS|ANITECHNOLOGIES|OLAMONEY
+Rapido	Travel	RAPIDO
+IRCTC	Travel	IRCTC
+redBus	Travel	REDBUS
+MakeMyTrip	Travel	MAKEMYTRIP|MMT
+Goibibo	Travel	GOIBIBO
+Cleartrip	Travel	CLEARTRIP
+EaseMyTrip	Travel	EASEMYTRIP
+IndiGo	Travel	INTERGLOBE|INDIGO
+Air India	Travel	AIRINDIA
+FASTag	Travel	FASTAG|NETCFASTAG
+Metro	Travel	NAMMAMETRO|BMRC|DMRC|DELHIMETRO|MMRCL
+Indian Oil	Fuel	INDIANOIL|IOCL
+BPCL	Fuel	BPCL|BHARATPETROLEUM
+HPCL	Fuel	HPCL|HINDUSTANPETROLEUM
+Shell	Fuel	SHELLINDIA|SHELLFUEL
+Netflix	Subscriptions	NETFLIX
+Spotify	Subscriptions	SPOTIFY
+Disney+ Hotstar	Subscriptions	HOTSTAR|DISNEY
+YouTube	Subscriptions	YOUTUBE
+SonyLIV	Subscriptions	SONYLIV
+ZEE5	Subscriptions	ZEE5
+JioCinema	Subscriptions	JIOCINEMA
+Google Play	Subscriptions	GOOGLEPLAY|PLAYSTORE
+Apple	Subscriptions	ITUNES|APPLE
+OpenAI	Subscriptions	OPENAI|CHATGPT
+BookMyShow	Entertainment	BOOKMYSHOW
+Playo	Entertainment	PLAYO
+Airtel	Bills	AIRTEL
+Jio	Bills	RELIANCEJIO|JIOPREPAID|JIOFIBER
+Vi	Bills	VODAFONEIDEA|VILPREPAID
+BSNL	Bills	BSNL
+ACT Fibernet	Bills	ACTFIBERNET|HATHWAY
+Tata Play	Bills	TATAPLAY|TATASKY|DISHTV
+Electricity	Bills	ELECTRICITY|BESCOM|MSEDCL|TATAPOWER|BSES|TORRENTPOWER
+Gas	Bills	MAHANAGARGAS|INDRAPRASTHAGAS|ADANIGAS
+Water	Bills	BWSSB|JALBOARD
+LIC	Insurance	LICOFINDIA|LIFEINSURANCECORP
+HDFC Life	Insurance	HDFCLIFE
+ICICI Prudential	Insurance	ICICIPRU
+Star Health	Insurance	STARHEALTH
+Acko	Insurance	ACKO
+Policybazaar	Insurance	POLICYBAZAAR
+Tata AIA	Insurance	TATAAIA
+Insurance	Insurance	INSURANCE|PREMIUMPAYMENT
+Apollo	Health	APOLLO
+PharmEasy	Health	PHARMEASY
+Tata 1mg	Health	TATA1MG
+Netmeds	Health	NETMEDS
+MedPlus	Health	MEDPLUS
+Practo	Health	PRACTO
+Cult.fit	Health	CULTFIT
+Hospital	Health	HOSPITAL|CLINIC|DIAGNOSTIC|PATHLAB|THYROCARE|LALPATH
+Udemy	Education	UDEMY
+Coursera	Education	COURSERA
+Byju's	Education	BYJU
+Unacademy	Education	UNACADEMY
+Mutual fund	Investments	INDIANCLEARINGCORP|ICCL|NSECLEARING|BSESTARMF|MUTUALFUND
+Zerodha	Investments	ZERODHA
+Groww	Investments	GROWW
+Upstox	Investments	UPSTOX
+Kuvera	Investments	KUVERA
+INDmoney	Investments	INDMONEY
+Pension (NPS)	Investments	NATIONALPENSION|AXISBANKNPS|NPSTRUST
+Sovereign gold bond	Investments	SOVEREIGNGOLD
+Loan EMI	Loans	^EMI\d|BAJAJFINANCE|BAJAJFINSERV|HDBFINANCIAL|TATACAPITAL|LICHOUSING|ECOFY|KISETSU|LAZYPAY|KREDITBEE|MONEYVIEW|LOANREPAY
+Credit card bill	Card payment	CREDCLUB|PAYMENTONCRED|CREDITCARDPAYMENT|AMERICANEXPRESS
+Cash withdrawal	Cash	NFSCASH|CASHWITHDRAWAL|ATMWDL|CWDR
+Income tax	Taxes	CBDT|INCOMETAX
+Bank interest	Income	INTERESTCREDIT|INTERESTPAID|MONTHLYINTEREST|INTCOLL|INTPD
+Bank charges	Fees	SMSCHG|ANNUALFEE|DEBITCARDFEE|AMCCHARGE
+Mutual fund SIP	Investments	ACHD.{0,25}MF
+Person transfer	Transfers	UPI/P2A|PAIDVIACR|PAYMENTFROMPHONE|SENTUSINGPAYTM|UPISENDMONEY|^IMPS|^NEFTDR|^RTGSDR
+Own transfer	Transfers	STANDINGINSTRUCTION

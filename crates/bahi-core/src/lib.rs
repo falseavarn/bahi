@@ -4,6 +4,7 @@ pub mod axis;
 pub mod bank;
 pub mod hdfc;
 pub mod idfc;
+pub mod patterns;
 pub mod pdf;
 
 use chrono::NaiveDate;
