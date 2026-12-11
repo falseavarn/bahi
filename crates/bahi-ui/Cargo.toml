@@ -2,6 +2,7 @@
 name = "bahi-ui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "bahi"
