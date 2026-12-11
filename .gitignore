@@ -1,0 +1,5 @@
+# Real bank statements: never commit
+repo/
+*.pdf
+target/
+*.db
