@@ -196,3 +196,16 @@ Limit: Edit and Delete appear on hover only, so there is no touch path yet. Keyb
 Reason: the founder wants pattern create, edit and delete only on the Patterns tab, and the Categories tab only to attach or detach patterns, with quick actions. Category actions sit next to the category name.
 Decision: `Store::set_pattern_category` moves a pattern in one step (a built-in that moves becomes the user's). Detach sets the category to none. Detach has no confirm. The Add pattern button and the Edit and Delete actions left the category pane. This narrows the entry "Categories tab becomes master and detail". The Unclassified stack still creates patterns, because it exists to finish a group.
 Limit: not yet checked by clicking Attach or Detach in a live window.
+
+## 2026-12-12: A pattern stands alone; tab actions live inside tabs
+
+Reason: the founder said a pattern needs no category or tag, and that each tab's New button belongs inside the tab, not in the top bar. The "Statements run to" date moved from the top bar to Accounts.
+Decision: the pattern dialog and the Unclassified card need only a label (and a valid regex). A group on the stack counts as done when a pattern with no category matches its sample, so it leaves the stack and the category can be attached later. Such a pattern does not categorize rows until it gets a category.
+Limit: not yet checked by adding a category-less pattern in a live window.
+
+## 2026-12-12: Icon rail and search in dropdowns
+
+Reason: the founder asked for a tidier sidebar in the VS Code layout with an icon library, and for search in every category, tag and pattern dropdown.
+Decision: the 184 px text sidebar became a 52 px activity-bar rail. Icons come from `egui-phosphor` 0.15 (Regular, MIT, egui 0.38). The "Bahi" wordmark and the footer hints left the rail; the shortcut and the "stays on this computer" note are tooltips. Accounts uses the wallet icon, because the bank glyph rendered as a blank "0" in this font build.
+Every FastFrame combobox already filters as you type. Placeholders now say "Search ...", matches are highlighted, and an empty result says "No match".
+Limit: icons only, no side panel with sub-items. The shortcut keys are not shown without a hover.

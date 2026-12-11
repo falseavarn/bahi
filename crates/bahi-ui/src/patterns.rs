@@ -230,40 +230,6 @@ impl State {
             None => {}
         }
     }
-
-    /// The top bar button of the open tab.
-    pub fn open_new(&mut self) {
-        match self.tab {
-            Tab::Categories => {
-                self.cat_form = CatForm {
-                    open: true,
-                    ..Default::default()
-                }
-            }
-            Tab::Tags => {
-                self.tag_form = TagForm {
-                    open: true,
-                    ..Default::default()
-                }
-            }
-            _ => {
-                self.form = Form {
-                    open: true,
-                    ..Default::default()
-                }
-            }
-        }
-    }
-
-    /// The label of the top bar button for the open tab. None when the tab has no such button.
-    pub fn new_label(&self) -> Option<&'static str> {
-        match self.tab {
-            Tab::Categories => Some("New category"),
-            Tab::Patterns => Some("New pattern"),
-            Tab::Tags => Some("New tag"),
-            Tab::Unclassified => None,
-        }
-    }
 }
 
 fn unmatched(app: &App) -> Vec<Unmatched> {
@@ -287,7 +253,17 @@ fn unmatched(app: &App) -> Vec<Unmatched> {
         e.count += 1;
         e.total += t.txn.amount.abs();
     }
-    let mut v: Vec<Unmatched> = m.into_values().collect();
+    // A pattern with no category still finishes a group: the pattern exists, the category comes later.
+    let loose: Vec<&Pattern> = app
+        .data
+        .patterns
+        .iter()
+        .filter(|p| p.category.is_empty())
+        .collect();
+    let mut v: Vec<Unmatched> = m
+        .into_values()
+        .filter(|u| !loose.iter().any(|p| core::is_match(&p.regex, &u.sample)))
+        .collect();
     v.sort_by(|a, b| b.total.cmp(&a.total).then(a.suggestion.cmp(&b.suggestion)));
     v
 }
@@ -444,7 +420,13 @@ fn edit_form(app: &App, p: &Pattern) -> Form {
 fn categories_view(app: &mut App, ui: &mut egui::Ui) {
     let cats = app.data.categories.clone();
     if cats.is_empty() {
-        ui.label(theme::muted("No categories yet. Use New category."));
+        ui.label(theme::muted("No categories yet."));
+        if ui.add(theme::primary_button("New category")).clicked() {
+            app.patterns.cat_form = CatForm {
+                open: true,
+                ..Default::default()
+            };
+        }
         return;
     }
     let s = &mut app.patterns;
@@ -580,7 +562,9 @@ fn category_detail(app: &mut App, ui: &mut egui::Ui, cat: &str, n: usize, act: &
         ui.add_space(8.0);
         ui.add(
             Combobox::new("attach_pattern", &mut app.patterns.attach)
-                .placeholder("Attach a pattern")
+                .placeholder("Search patterns to attach")
+                .highlight_matches(true)
+                .empty_text("No pattern matches")
                 .width(260.0)
                 .items(items),
         );
@@ -809,6 +793,12 @@ fn do_act(app: &mut App, act: Option<Act>) {
 
 fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
+        if ui.add(theme::primary_button("New pattern")).clicked() {
+            app.patterns.form = Form {
+                open: true,
+                ..Default::default()
+            };
+        }
         ui.add(
             fastframe_ui::Input::new(&mut app.patterns.pattern_filter)
                 .placeholder("Filter by label, category or regex")
@@ -885,7 +875,8 @@ fn category_picker(
     }
     ui.add(
         Combobox::new(salt, value)
-            .placeholder("Category (type to add a new one)")
+            .placeholder("Search categories, or type a new one")
+            .highlight_matches(true)
             .width(width)
             .items(items)
             .cleanable(true)
@@ -918,7 +909,8 @@ fn tag_picker(
     items.extend(missing.into_iter().map(|t| (t.clone(), t)));
     ui.add(
         Combobox::multiple(salt, tags)
-            .placeholder("Tags (optional, type to add a new one)")
+            .placeholder("Search tags, or type a new one")
+            .highlight_matches(true)
             .width(width)
             .items(items)
             .create(|t| bahi_core::tags::normalize(t).unwrap_or_default()),
@@ -992,7 +984,7 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
     let editing = f.editing.is_some();
     Dialog::new("pattern_dialog")
         .title(if editing { "Edit pattern" } else { "New pattern" })
-        .description("A pattern gives matching rows a merchant label and a category, and adds tags. It also applies to old rows. A category and tags are both optional, but a pattern needs at least one.")
+        .description("A pattern gives matching rows a merchant label and a category, and adds tags. It also applies to old rows. A category and tags are both optional: attach them later.")
         .width(500.0)
         .centered()
         .show(ctx, &mut open, |ui| {
@@ -1038,10 +1030,7 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
                 _ => {}
             }
             ui.label(theme::muted("Patterns see the narration in capitals with the spaces removed, so write JANESMITH, not Jane Smith.").size(12.0));
-            let has_category = f.category.as_deref().is_some_and(|c| !c.trim().is_empty());
-            let ready = !f.merchant.trim().is_empty()
-                && (has_category || !f.tags.is_empty())
-                && matches!(check, Some(Ok(())));
+            let ready = !f.merchant.trim().is_empty() && matches!(check, Some(Ok(())));
             ui.add_space(6.0);
             if ui
                 .add_enabled(ready, theme::primary_button(if editing { "Save pattern" } else { "Add pattern" }))
@@ -1110,7 +1099,9 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(6.0);
                 ui.add(
                     Combobox::multiple("cat_form_patterns", &mut f.patterns)
-                        .placeholder("Patterns to attach (optional)")
+                        .placeholder("Search patterns to attach (optional)")
+                        .highlight_matches(true)
+                        .empty_text("No pattern matches")
                         .width(370.0)
                         .items(items),
                 );
@@ -1188,7 +1179,9 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
                     ui.label(theme::muted("Patterns"));
                     ui.add(
                         Combobox::multiple("tag_form_patterns", &mut f.patterns)
-                            .placeholder("Optional, for auto-tagging")
+                            .placeholder("Search patterns (optional, for auto-tagging)")
+                            .highlight_matches(true)
+                            .empty_text("No pattern matches")
                             .width(310.0)
                             .items(items.clone()),
                     );
@@ -1243,15 +1236,25 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
 
 /// Every tag as a quiet row: color dot, name, counts. Edit and Delete show on hover.
 fn tags_view(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        if ui.add(theme::primary_button("New tag")).clicked() {
+            app.patterns.tag_form = TagForm {
+                open: true,
+                ..Default::default()
+            };
+        }
+        if !app.data.tags.is_empty() {
+            ui.add(
+                fastframe_ui::Input::new(&mut app.patterns.tag_filter)
+                    .placeholder("Filter tags")
+                    .width(320.0),
+            );
+        }
+    });
     if app.data.tags.is_empty() {
-        ui.label(theme::muted("No tags yet. Use New tag."));
+        ui.label(theme::muted("No tags yet."));
         return;
     }
-    ui.add(
-        fastframe_ui::Input::new(&mut app.patterns.tag_filter)
-            .placeholder("Filter tags")
-            .width(320.0),
-    );
     ui.label(
         theme::muted("A tag goes on rows by hand, or by a pattern that lists it. Click a dot to change its color. Up and Down pick a row, E edits it, Delete removes it.")
             .size(12.0),
@@ -1545,7 +1548,7 @@ fn top_card(app: &mut App, ui: &mut egui::Ui, u: &Unmatched) -> Option<Action> {
         let category = p.category.clone().unwrap_or_default();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let ready = !merchant.trim().is_empty() && !category.trim().is_empty();
+            let ready = !merchant.trim().is_empty();
             if ui
                 .add_enabled(ready, theme::primary_button("Add pattern"))
                 .clicked()

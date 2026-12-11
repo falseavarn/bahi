@@ -37,12 +37,38 @@ pub enum Screen {
 }
 
 impl Screen {
-    const ALL: [(Screen, &'static str, egui::Key); 5] = [
-        (Screen::Overview, "Overview", egui::Key::Num1),
-        (Screen::Transactions, "Transactions", egui::Key::Num2),
-        (Screen::Outlook, "Outlook", egui::Key::Num3),
-        (Screen::Patterns, "Categories", egui::Key::Num4),
-        (Screen::Accounts, "Accounts", egui::Key::Num5),
+    /// Screen, name, shortcut key, icon. The first four sit at the top of the rail, the last at the bottom.
+    const ALL: [(Screen, &'static str, egui::Key, &'static str); 5] = [
+        (
+            Screen::Overview,
+            "Overview",
+            egui::Key::Num1,
+            egui_phosphor::regular::SQUARES_FOUR,
+        ),
+        (
+            Screen::Transactions,
+            "Transactions",
+            egui::Key::Num2,
+            egui_phosphor::regular::LIST_BULLETS,
+        ),
+        (
+            Screen::Outlook,
+            "Outlook",
+            egui::Key::Num3,
+            egui_phosphor::regular::TREND_UP,
+        ),
+        (
+            Screen::Patterns,
+            "Categories",
+            egui::Key::Num4,
+            egui_phosphor::regular::TAG,
+        ),
+        (
+            Screen::Accounts,
+            "Accounts",
+            egui::Key::Num5,
+            egui_phosphor::regular::WALLET,
+        ),
     ];
 }
 
@@ -296,7 +322,7 @@ impl eframe::App for App {
             self.start_job(&ctx, path);
         }
         ctx.input_mut(|i| {
-            for (screen, _, key) in Screen::ALL {
+            for (screen, _, key, _) in Screen::ALL {
                 if i.consume_key(egui::Modifiers::COMMAND, key) {
                     self.screen = screen;
                 }
@@ -309,7 +335,8 @@ impl eframe::App for App {
 
         egui::Panel::left("nav")
             .resizable(false)
-            .exact_size(184.0)
+            .exact_size(RAIL)
+            .frame(egui::Frame::NONE.fill(theme::SUNK))
             .show(ui, |ui| self.nav(ui));
         egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
         self.export_window(&ctx);
@@ -354,39 +381,56 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// An icon rail like the VS Code activity bar: screens at the top, Accounts at the bottom.
+    /// A tooltip gives the name and the shortcut. The chosen screen has an Ember bar.
     fn nav(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(10.0);
-        ui.heading(RichText::new("Bahi").color(theme::EMBER));
-        ui.add_space(10.0);
-        for (screen, name, _) in Screen::ALL {
-            let selected = self.screen == screen;
-            let label = if selected {
-                RichText::new(name).color(theme::EMBER)
-            } else {
-                RichText::new(name)
-            };
-            let r = ui.add_sized(
-                vec2(ui.available_width(), 28.0),
-                egui::Button::new(label)
-                    .selected(selected)
-                    .fill(if selected {
-                        theme::ACTIVE
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    }),
-            );
-            if r.clicked() {
-                self.screen = screen;
-            }
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.add_space(8.0);
+        let last = Screen::ALL.len() - 1;
+        for (i, (screen, name, _, icon)) in Screen::ALL.into_iter().enumerate().take(last) {
+            self.rail_button(ui, screen, name, icon, i + 1);
         }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.label(theme::muted("Stays on this computer").size(12.0));
-            ui.label(theme::muted("Ctrl+1 to 5 switch screen, Ctrl+O imports").size(12.0));
+            let (screen, name, _, icon) = Screen::ALL[last];
+            self.rail_button(ui, screen, name, icon, last + 1);
+            let lock = ui.label(
+                RichText::new(egui_phosphor::regular::LOCK_SIMPLE)
+                    .size(16.0)
+                    .color(theme::MUTED.gamma_multiply(0.6)),
+            );
+            lock.on_hover_text("Everything stays on this computer. Ctrl+O imports statements.");
         });
     }
 
-    /// The bar follows the screen: filters where they apply, the one action of the screen at the right.
+    fn rail_button(&mut self, ui: &mut egui::Ui, screen: Screen, name: &str, icon: &str, n: usize) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(RAIL, 48.0), egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let selected = self.screen == screen;
+        let color = if selected {
+            theme::EMBER
+        } else if resp.hovered() {
+            egui::Color32::WHITE
+        } else {
+            theme::MUTED
+        };
+        if selected {
+            let bar = egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(2.0, 32.0));
+            ui.painter().rect_filled(bar, 1.0, theme::EMBER);
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(24.0),
+            color,
+        );
+        if resp.on_hover_text(format!("{name}  (Ctrl+{n})")).clicked() {
+            self.screen = screen;
+        }
+    }
+
+    /// The bar follows the screen: filters where they apply, Export and backup at the right on Accounts. Actions of a tab live inside the tab.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -400,20 +444,17 @@ impl App {
                     .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = (self.screen == Screen::Patterns).then(|| self.patterns.new_label()).flatten();
-                if label.is_some_and(|l| ui.add(theme::primary_button(l)).clicked()) {
-                    self.patterns.open_new();
-                } else if self.screen == Screen::Accounts && ui.add(fastframe_ui::Button::new("Export and backup")).clicked() {
+                if self.screen == Screen::Accounts && ui.add(fastframe_ui::Button::new("Export and backup")).clicked() {
                     self.export.open = true;
-                }
-                if let Some(d) = self.data.as_of {
-                    ui.label(theme::muted(format!("Statements run to {}", d.format("%d %b %Y"))));
                 }
             });
         });
         ui.add_space(4.0);
     }
 }
+
+/// Width of the icon rail.
+const RAIL: f32 = 52.0;
 
 fn db_path() -> String {
     if let Ok(p) = std::env::var("BAHI_DB") {

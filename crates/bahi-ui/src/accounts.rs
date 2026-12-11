@@ -8,6 +8,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     drop_zone(app, ui);
     jobs(app, ui);
     ui.add_space(10.0);
+    if let Some(d) = app.data.as_of {
+        ui.label(theme::muted(format!(
+            "Statements run to {}",
+            d.format("%d %b %Y")
+        )));
+        ui.add_space(4.0);
+    }
     table(app, ui);
 }
 

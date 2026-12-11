@@ -46,6 +46,8 @@ pub fn fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, name.into());
     }
+    // Icons are a fallback of the proportional face, so `icons::X` can sit in any label.
+    egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
     ctx.set_fonts(defs);
 }
 
@@ -233,6 +235,8 @@ pub fn dropdown<T: PartialEq + Clone>(
         fastframe_ui::Combobox::new(salt, value)
             .placeholder(placeholder.to_owned())
             .cleanable(true)
+            .highlight_matches(true)
+            .empty_text("No match")
             .width(width)
             .items(items),
     );

@@ -12,6 +12,7 @@ path = "src/main.rs"
 bahi-core = { path = "../bahi-core" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 eframe = "0.38.0"
+egui-phosphor = "0.15"
 egui_extras = "0.38.0"
 fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
