@@ -278,3 +278,9 @@ Alternative rejected: keep the single calls and only move them to a thread (a fa
 Reason: the founder asked if a yearly statement and monthly statements of the same account still give correct rows.
 Finding: `Store::import` keeps one row per `(account, date, amount, balance, nth)`. `nth` counts repeats of the same date, amount and balance inside one statement, so overlapping statements give the same key and the second import skips the row. Test `yearly_and_monthly_statements_in_any_order_give_the_same_rows` imports 12 months and the year in three orders, with a debit, refund, debit pattern on one day. Rows are never lost or doubled.
 Limits, checked in code but not with real overlapping PDFs: statements must cut at whole days (a statement that ends in the middle of a day can give a different `nth`). The account is found by bank, customer ID and account number, so the digits must be the same in both statements. The narration kept is the one of the first import.
+
+## 2026-12-13: Overview date range
+
+Reason: the founder asked for a date range on the dashboard.
+Decision: the range dropdown gains short presets (30 days, this month, 3 and 6 months) and "Pick dates", which shows a FastFrame range picker. The rows, the chart, the table and "Where it went" use `from` to `to`. The month and year projections still read all rows.
+Limits: the chosen range is not kept between runs. The picker was not clicked in a live window.

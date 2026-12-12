@@ -15,14 +15,21 @@ enum View {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Range {
+    Last30,
+    ThisMonth,
+    Last3,
+    Last6,
     Last12,
     FinancialYear,
     All,
+    /// The two days picked in `State::custom`.
+    Custom,
 }
 
 pub struct State {
     period: Period,
     range: Range,
+    custom: fastframe_ui::DateRange,
     view: View,
 }
 
@@ -31,6 +38,7 @@ impl Default for State {
         State {
             period: Period::Month,
             range: Range::Last12,
+            custom: Default::default(),
             // Dev only: BAHI_VIEW=donut or treemap.
             view: match std::env::var("BAHI_VIEW").ok().as_deref() {
                 Some("donut") => View::Donut,
@@ -81,23 +89,53 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             fastframe_ui::Combobox::new("range", &mut range)
                 .width(180.0)
                 .items([
+                    (Range::Last30, "Last 30 days"),
+                    (Range::ThisMonth, "This month"),
+                    (Range::Last3, "Last 3 months"),
+                    (Range::Last6, "Last 6 months"),
                     (Range::Last12, "Last 12 months"),
                     (Range::FinancialYear, "This financial year"),
                     (Range::All, "Everything"),
+                    (Range::Custom, "Pick dates"),
                 ]),
         );
         app.overview.range = range.unwrap_or(app.overview.range);
+        if app.overview.range == Range::Custom {
+            ui.add(
+                fastframe_ui::DatePicker::range(&mut app.overview.custom)
+                    .placeholder("From and to")
+                    .cleanable(true)
+                    .width(260.0),
+            );
+        }
     });
-    let from = match app.overview.range {
-        Range::Last12 => as_of - Duration::days(365),
-        Range::FinancialYear => reports::bucket_start(as_of, Period::FinancialYear),
-        Range::All => NaiveDate::MIN,
+    let ago = |n: u32| {
+        as_of
+            .checked_sub_months(chrono::Months::new(n))
+            .unwrap_or(NaiveDate::MIN)
+    };
+    let day = |d: Option<fastframe_ui::Date>| {
+        d.and_then(|d| NaiveDate::from_ymd_opt(d.year(), d.month().into(), d.day().into()))
+    };
+    // `from` and `to` are both included. A range that is not picked yet shows everything.
+    let (from, to) = match app.overview.range {
+        Range::Last30 => (as_of - Duration::days(29), as_of),
+        Range::ThisMonth => (reports::bucket_start(as_of, Period::Month), as_of),
+        Range::Last3 => (ago(3), as_of),
+        Range::Last6 => (ago(6), as_of),
+        Range::Last12 => (as_of - Duration::days(365), as_of),
+        Range::FinancialYear => (reports::bucket_start(as_of, Period::FinancialYear), as_of),
+        Range::All => (NaiveDate::MIN, as_of),
+        Range::Custom => (
+            day(app.overview.custom.start).unwrap_or(NaiveDate::MIN),
+            day(app.overview.custom.end).unwrap_or(as_of),
+        ),
     };
     let opts = app.options();
     let all_rows = app.data.rows(app.account);
     let rows: Vec<_> = all_rows
         .iter()
-        .filter(|r| r.date >= from)
+        .filter(|r| r.date >= from && r.date <= to)
         .cloned()
         .collect();
     let buckets = reports::breakdown(&rows, &opts, app.overview.period);
@@ -120,7 +158,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .id_salt("overview_side_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    categories(ui, &rows, &opts, from, as_of, &mut view);
+                    categories(ui, &rows, &opts, from, to, &mut view);
                     projections(ui, &all_rows, &opts, as_of);
                 });
         });

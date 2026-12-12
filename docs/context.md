@@ -30,6 +30,7 @@ Works:
 Known limits:
 * Own-account matching pairs a debit and a credit of equal amount in two accounts within 2 days. Only rows no merchant rule claimed take part. A coincidence (a friend pays back the same amount you sent to someone else) can pair wrongly. Matched rows show as "Own transfer" in Transactions. The Count transfers box includes them again.
 * Outlook is only as good as that split: it takes averages of income and spending.
+* Overview range (`overview.rs`, `Range`): Last 30 days, This month, Last 3 months, Last 6 months, Last 12 months, This financial year, Everything, or Pick dates (a FastFrame date range picker; an open end means everything on that side). `from` and `to` are both included. Projections ignore the range.
 * The Overview table and chart ignore accounts with no rows in range. Years with no data do not show as empty periods.
 * "Transfers" holds person-to-person payments and moves between the user's own accounts. It is the largest category. Reports must let the user mark own accounts, or they will count as spending.
 * Category is not stored on a row. The caller runs the `Categorizer`. Changing a rule changes old rows at once.
