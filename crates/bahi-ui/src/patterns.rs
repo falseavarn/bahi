@@ -861,14 +861,16 @@ fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
     do_act(app, act);
 }
 
-/// A category dropdown that can also create a new category by typing its name.
+/// A category dropdown that can also create a new category by typing its name. The new category
+/// is saved at once. Returns true when it made one, so the caller reloads the lists.
 fn category_picker(
     ui: &mut egui::Ui,
+    store: &bahi_core::store::Store,
     salt: impl egui::AsIdSalt,
     value: &mut Option<String>,
     cats: &[String],
     width: f32,
-) {
+) -> bool {
     let mut items: Vec<(String, String)> = cats.iter().map(|c| (c.clone(), c.clone())).collect();
     if let Some(v) = value.as_ref().filter(|v| !cats.contains(v)) {
         items.push((v.clone(), v.clone()));
@@ -885,17 +887,26 @@ fn category_picker(
     if value.as_deref() == Some("") {
         *value = None;
     }
+    let Some(v) = value.as_ref().filter(|v| !cats.contains(v)) else {
+        return false;
+    };
+    // The category may exist already (a built-in pattern uses it): then add_category refuses, and that is fine.
+    match store.add_category(v) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
 }
 
 /// A multi-select over the existing tags that can create new ones. Each new tag gets a color row.
 fn tag_picker(
     ui: &mut egui::Ui,
+    store: &bahi_core::store::Store,
     salt: impl egui::AsIdSalt,
     tags: &mut Vec<String>,
     colors: &mut HashMap<String, String>,
     data: &Data,
     width: f32,
-) {
+) -> bool {
     let mut items: Vec<(String, String)> = data
         .tags
         .iter()
@@ -917,10 +928,17 @@ fn tag_picker(
     );
     tags.retain(|t| !t.is_empty());
     colors.retain(|t, _| tags.contains(t));
-    for t in tags
+    let mut created = false;
+    let shown: Vec<String> = tags
         .iter()
-        .filter(|t| !data.tags.iter().any(|(x, _)| x == *t))
-    {
+        .filter(|t| colors.contains_key(*t) || !data.tags.iter().any(|(x, _)| x == *t))
+        .cloned()
+        .collect();
+    for t in &shown {
+        // A new tag is saved at once, so every list shows it. Its color row stays until the form closes.
+        if !data.tags.iter().any(|(x, _)| x == t) && store.create_tag(t, None).is_ok() {
+            created = true;
+        }
         let used: Vec<String> = data
             .tag_colors
             .values()
@@ -932,6 +950,7 @@ fn tag_picker(
             .or_insert_with(|| bahi_core::tags::suggest_color(&used).to_string());
         color_row(ui, t, hex);
     }
+    created
 }
 
 /// The color choice for a new tag: the 12 presets and a picker.
@@ -979,8 +998,10 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
     let cats = category_names(app);
     let mut open = true;
     let mut submit = false;
+    let mut created = false;
     let f = &mut app.patterns.form;
     let data = &app.data;
+    let store = &app.store;
     let editing = f.editing.is_some();
     Dialog::new("pattern_dialog")
         .title(if editing { "Edit pattern" } else { "New pattern" })
@@ -1002,10 +1023,10 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
                     ui.add(fastframe_ui::Input::new(&mut f.sample).placeholder("Paste a narration").width(340.0));
                     ui.end_row();
                     ui.label(theme::muted("Category"));
-                    category_picker(ui, "form_cat", &mut f.category, &cats, 340.0);
+                    created |= category_picker(ui, store, "form_cat", &mut f.category, &cats, 340.0);
                     ui.end_row();
                     ui.label(theme::muted("Tags"));
-                    ui.vertical(|ui| tag_picker(ui, "form_tags", &mut f.tags, &mut f.colors, data, 340.0));
+                    ui.vertical(|ui| created |= tag_picker(ui, store, "form_tags", &mut f.tags, &mut f.colors, data, 340.0));
                     ui.end_row();
                 });
             let check = (!f.regex.is_empty()).then(|| core::validate(&f.regex));
@@ -1039,6 +1060,9 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
                 submit = true;
             }
         });
+    if created {
+        app.reload();
+    }
     if submit {
         let f = &app.patterns.form;
         let category = f.category.clone().unwrap_or_default();
@@ -1187,9 +1211,6 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
                     );
                     ui.end_row();
                 });
-            if !editing {
-                preset_buttons(ui, &mut f.name);
-            }
             let hex = f
                 .color
                 .get_or_insert_with(|| bahi_core::tags::suggest_color(&used).to_string());
@@ -1265,7 +1286,7 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
         .data
         .tags
         .iter()
-        .filter(|t| t.0.contains(&f))
+        .filter(|t| t.0.to_lowercase().contains(&f))
         .cloned()
         .collect();
     let mut action = None;
@@ -1345,19 +1366,6 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
         app.patterns.confirm = Some(Pending::Tag { name });
     }
     apply_color(app, action);
-}
-
-/// Small buttons for the preset tags. A click puts the tag in `target`.
-pub fn preset_buttons(ui: &mut egui::Ui, target: &mut String) {
-    egui::CollapsingHeader::new(theme::muted("Tag ideas")).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (tag, hint) in bahi_core::tags::PRESETS {
-                if ui.small_button(tag).on_hover_text(hint).clicked() {
-                    *target = tag.to_string();
-                }
-            }
-        });
-    });
 }
 
 /// Groups of one direction, in stack order: skipped ones sit lower, then the biggest first.
@@ -1508,6 +1516,8 @@ fn top_card(app: &mut App, ui: &mut egui::Ui, u: &Unmatched) -> Option<Action> {
         .get_or_insert_with(|| core::guess_merchant(&u.sample))
         .clone();
     let mut action = None;
+    let mut created = false;
+    let store = &app.store;
     theme::card(ui, |ui| {
         let w = ui.available_width();
         ui.add(egui::Label::new(
@@ -1529,16 +1539,18 @@ fn top_card(app: &mut App, ui: &mut egui::Ui, u: &Unmatched) -> Option<Action> {
                     .placeholder("Label")
                     .width(150.0),
             );
-            category_picker(
+            created |= category_picker(
                 ui,
+                store,
                 ("prompt_cat", &key),
                 &mut p.category,
                 &cats,
                 (w - 160.0).max(120.0),
             );
         });
-        tag_picker(
+        created |= tag_picker(
             ui,
+            store,
             ("prompt_tags", &key),
             &mut p.tags,
             &mut p.colors,
@@ -1574,6 +1586,9 @@ fn top_card(app: &mut App, ui: &mut egui::Ui, u: &Unmatched) -> Option<Action> {
         });
     });
     p.merchant = Some(merchant);
+    if created {
+        app.reload();
+    }
     action
 }
 
@@ -1613,7 +1628,18 @@ fn rows_panel(app: &App, ui: &mut egui::Ui, u: &Unmatched) {
                     ui,
                     theme::num(theme::inr(t.txn.balance, false), Some(theme::MUTED)),
                 ),
-                _ => cell.label(ui, t.txn.narration.clone()),
+                _ => {
+                    // cell.label cannot be selected; this one can, and the menu copies it whole.
+                    let text = &t.txn.narration;
+                    let r = ui.add(egui::Label::new(text).truncate().selectable(true));
+                    r.context_menu(|ui| {
+                        if ui.button("Copy narration").clicked() {
+                            ui.ctx().copy_text(text.clone());
+                            ui.close();
+                        }
+                    });
+                    r
+                }
             };
         },
     );

@@ -233,3 +233,36 @@ Reason: the founder asked for one app folder, an About dialog, and release targe
 Decision: data folder is `falseavarn/bahi` under the local app data folder (`dirs::data_local_dir`), and the old `bahi` folder moves there once. This supersedes the old path `$XDG_DATA_HOME/bahi`. Targets: Linux x86_64 (`.deb`, `.tar.gz`) and Windows x86_64 (portable `.zip`, per-user Inno Setup installer). Distribution starts with GitHub Releases and a page on falseavarn.com; Flathub and winget come next. No auto-update, because Bahi sends nothing out. App id is `com.falseavarn.bahi`.
 Rejected: an AppImage and macOS builds for now (more setup, no request). Code signing is not done; Windows SmartScreen will warn until it is.
 Limits: the workflow and the Windows build were never run. The About dialog and the folder move were not tried on a real data folder.
+
+## 2026-12-13: Inline category and tag create now saves at once
+
+Reason: a category or tag typed in a picker reached the database only on "Add pattern". Other lists did not show it, and it was lost if the form closed.
+Decision: `category_picker` and `tag_picker` (`patterns.rs`) save a new name at once and return `true`. The caller then runs `App::reload`. Used in the pattern dialog and in the Unclassified card. The Transactions category filter lists every category, not only those in use.
+Limit: a name typed and then abandoned stays. Delete it in the Categories or Tags view.
+
+## 2026-12-13: Tags keep case and special characters
+
+Reason: the founder asked for upper case, lower case and special characters.
+Decision: `tags::normalize` only trims and joins spaces. It no longer lowercases and no longer rejects commas. It still rejects an empty tag or one over 40 characters. This supersedes "Tags are lower case, no comma".
+Limit: "Work" and "work" are two tags. `;` and `,` in a tag can look like separators in CSV and HTML exports.
+
+## 2026-12-13: Tag ideas removed
+
+Reason: the founder asked for it. `tags::PRESETS`, the "Ideas" row and the "Tag ideas" section are gone.
+
+## 2026-12-13: Edit mode and a category set by hand on one row
+
+Reason: the founder asked to change the category and tags of a row inline in the Transactions table.
+Decision: a View/Edit switch. In Edit mode the Category cell is a combobox and the Tags cell is a multi-select. Each change is saved at once, then the data reloads. A category set on a row is stored in the new table `txn_category` (row id to category) and wins over the pattern category in `export::collect`. Clearing it brings the pattern category back. Rename and delete of a category update it.
+Rejected: change the pattern instead (a row edit would change many rows). Store the category on `txns` (needs a migration of the main table).
+Limits: rule tags are not shown in the Edit cell. A row with a hand category leaves the Unclassified stack. A backup does not carry `txn_category`. The cells were not tried in a live window.
+
+## 2026-12-13: Unclassified rows can be copied
+
+Reason: `TableCell::label` is not selectable. The narration cell in the Unclassified row table is now a selectable label with a "Copy narration" menu. Other columns and the Transactions table are unchanged.
+
+## 2026-12-13: RPM package
+
+Reason: the founder asked for an RPM build.
+Decision: `[package.metadata.generate-rpm]` in `crates/bahi-ui/Cargo.toml`, same file list as the `.deb`. Build: `cargo build --release -p bahi-ui && cargo generate-rpm -p crates/bahi-ui -o dist/`.
+Limits: no `Requires` lines, not signed, not in the release workflow (the founder said not to touch the workflow yet).

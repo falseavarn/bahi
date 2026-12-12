@@ -1,31 +1,11 @@
 //! Tags are free labels on a row, on top of its category: category Food, tag "team lunch".
 //! A row can have many. The user adds them by hand, and tag rules add them by narration.
 //!
-//! A tag is stored in lower case with single spaces. It cannot hold a comma.
+//! A tag keeps its case and its special characters, with single spaces. "Work" and "work" are two tags.
 
 use regex::RegexSet;
 
 pub const MAX_LEN: usize = 40;
-
-/// Ideas shown to the user: a tag and what it is for. Nothing is applied until the user picks one.
-pub const PRESETS: [(&str, &str); 16] = [
-    ("team lunch", "Meals with colleagues"),
-    ("work", "Spent for your job or business"),
-    ("reimbursable", "Someone will pay you back"),
-    ("tax deductible", "Keep for your tax filing"),
-    ("gift", "For a birthday, wedding or festival"),
-    ("trip", "Travel, stay and food on a journey"),
-    ("family", "For parents, partner or children"),
-    ("kids", "School, toys and activities"),
-    ("health", "Doctor, medicine and tests"),
-    ("one-off", "Not a regular expense"),
-    ("shared", "Split with friends or flatmates"),
-    ("emergency", "Unplanned and urgent"),
-    ("date night", "Dinner, movies and outings"),
-    ("home", "Repairs, furniture and upkeep"),
-    ("commute", "Daily travel to work"),
-    ("treat", "Something nice for yourself"),
-];
 
 /// Preset colors for the color picker: name and hex. The user can pick any other color too.
 pub const COLORS: [(&str, &str); 12] = [
@@ -77,14 +57,10 @@ pub struct TagRule {
     pub regex: String,
 }
 
-/// "  Team   Lunch " becomes "team lunch". `None` for an empty tag, a long one, or one with a comma.
+/// "  Team   Lunch " becomes "Team Lunch". `None` for an empty tag or a long one.
 pub fn normalize(tag: &str) -> Option<String> {
-    let t = tag
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    (!t.is_empty() && t.chars().count() <= MAX_LEN && !t.contains([',', '\n'])).then_some(t)
+    let t = tag.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!t.is_empty() && t.chars().count() <= MAX_LEN).then_some(t)
 }
 
 pub struct TagRules {
@@ -123,9 +99,9 @@ mod tests {
 
     #[test]
     fn tags_are_normalized() {
-        assert_eq!(normalize("  Team   Lunch ").as_deref(), Some("team lunch"));
+        assert_eq!(normalize("  Team   Lunch ").as_deref(), Some("Team Lunch"));
         assert_eq!(normalize(""), None);
-        assert_eq!(normalize("a,b"), None);
+        assert_eq!(normalize("R&D, Q1 #2").as_deref(), Some("R&D, Q1 #2"));
         assert_eq!(normalize(&"x".repeat(41)), None);
     }
 
@@ -150,14 +126,6 @@ mod tests {
         let mut more = all.clone();
         more.push("#F4623A".into());
         assert_eq!(suggest_color(&more), "#E8913A");
-    }
-
-    #[test]
-    fn presets_are_valid_tags() {
-        for (tag, hint) in PRESETS {
-            assert_eq!(normalize(tag).as_deref(), Some(tag));
-            assert!(!hint.is_empty());
-        }
     }
 
     #[test]

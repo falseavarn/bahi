@@ -2,7 +2,7 @@
 
 use crate::{App, Screen, data, theme};
 use eframe::egui::{self, RichText};
-use fastframe_ui::{Column, Size, Table, TableCell, TableDelegate, TableState};
+use fastframe_ui::{Column, Combobox, Size, Table, TableCell, TableDelegate, TableState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Dir {
@@ -19,6 +19,8 @@ pub struct State {
     tag: Option<String>,
     new_tag: String,
     dir: Dir,
+    /// Edit mode: the Category and Tags cells become fields.
+    editing: bool,
     /// Index into `Data::txs`.
     pub selected: Option<usize>,
     table: TableState,
@@ -47,6 +49,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .txs
         .iter()
         .filter_map(|t| t.category.clone())
+        .chain(app.data.categories.iter().map(|c| c.0.clone()))
         .collect();
     cats.sort();
     cats.dedup();
@@ -74,6 +77,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .map(|(t, n)| (t.clone(), format!("{t} ({n})")))
             .collect();
         theme::dropdown(ui, "tx_tag", &mut s.tag, "Any tag", 140.0, tags);
+        theme::choice(ui, &mut s.editing, &[(false, "View"), (true, "Edit")]);
         theme::choice(
             ui,
             &mut s.dir,
@@ -135,13 +139,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         0.0
     };
     let table_h = (ui.available_height() - detail_h - 8.0).max(120.0);
+    let edit = app.transactions.editing;
     let columns = [
         Column::new("date", "Date").width(110.0),
         Column::new("amount", "Amount").width(130.0).text_right(),
         Column::new("balance", "Balance").width(130.0).text_right(),
         Column::new("merchant", "Merchant").width(150.0),
-        Column::new("category", "Category").width(130.0),
-        Column::new("tags", "Tags").width(130.0),
+        Column::new("category", "Category").width(if edit { 190.0 } else { 130.0 }),
+        Column::new("tags", "Tags").width(if edit { 240.0 } else { 130.0 }),
         Column::new("narration", "Narration").width(300.0).fill(),
     ];
     let mut table_state = std::mem::take(&mut app.transactions.table);
@@ -149,20 +154,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Some(i) => table_state.selection.select(i as u64),
         None => table_state.selection.clear(),
     }
-    let resp = Table::new(&mut table_state, &columns)
+    let mut cat_names: Vec<String> = app.data.categories.iter().map(|c| c.0.clone()).collect();
+    for t in &app.data.txs {
+        if let Some(c) = &t.category {
+            if !cat_names.contains(c) {
+                cat_names.push(c.clone());
+            }
+        }
+    }
+    let mut rows = Rows {
+        data: &app.data,
+        shown: &shown,
+        edit,
+        cats: cat_names.iter().map(|c| (c.clone(), c.clone())).collect(),
+        tag_items: app.data.tags.iter().map(|t| (t.0.clone(), t.0.clone())).collect(),
+        changes: Vec::new(),
+    };
+    let mut table = Table::new(&mut table_state, &columns)
         .id_salt("transactions")
         .size(Size::Small)
         .bordered(false)
         .stripe(true)
-        .max_height(table_h)
-        .show(
-            ui,
-            &mut Rows {
-                data: &app.data,
-                shown: &shown,
-            },
-        );
+        .max_height(table_h);
+    if edit {
+        table = table.row_height(34.0);
+    }
+    let resp = table.show(ui, &mut rows);
+    let changes = std::mem::take(&mut rows.changes);
     app.transactions.table = table_state;
+    if !changes.is_empty() {
+        for c in changes {
+            let result = match c {
+                Change::Category(id, c) => app.store.set_txn_category(id, c.as_deref()),
+                Change::AddTag(id, g) => app.store.add_tag(id, &g),
+                Change::RemoveTag(id, g) => app.store.remove_tag(id, &g).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = result {
+                app.error = Some(e);
+            }
+        }
+        // Reload so every list sees a new category or tag. The row stays selected.
+        let keep = app.transactions.selected;
+        app.reload();
+        app.transactions.selected = keep;
+    }
     let clicked = resp.clicked.map(|row| shown[row]);
     if let Some(i) = clicked {
         app.transactions.selected = if app.transactions.selected == Some(i) {
@@ -237,16 +272,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 add = Some(std::mem::take(&mut s.new_tag));
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::muted("Ideas"));
-            for (tag, hint) in bahi_core::tags::PRESETS {
-                if !manual.iter().chain(&auto).any(|g| g == tag)
-                    && ui.small_button(tag).on_hover_text(hint).clicked()
-                {
-                    add = Some(tag.to_string());
-                }
-            }
-        });
         if remove.is_some() || add.is_some() {
             let result = match (&remove, &add) {
                 (Some(g), _) => app.store.remove_tag(id, g).map_err(|e| e.to_string()),
@@ -267,6 +292,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 struct Rows<'a> {
     data: &'a data::Data,
     shown: &'a [usize],
+    edit: bool,
+    /// Every category, as (value, label) for a combobox.
+    cats: Vec<(String, String)>,
+    tag_items: Vec<(String, String)>,
+    /// What the user changed this frame.
+    changes: Vec<Change>,
+}
+
+/// One edit made in a cell, by row id.
+enum Change {
+    Category(i64, Option<String>),
+    AddTag(i64, String),
+    RemoveTag(i64, String),
 }
 
 impl TableDelegate for Rows<'_> {
@@ -300,11 +338,47 @@ impl TableDelegate for Rows<'_> {
             3 => {
                 cell.label(ui, t.merchant.clone().unwrap_or_default());
             }
+            4 if self.edit => {
+                let mut v = t.category.clone();
+                ui.add(
+                    Combobox::new(("tx_cat", t.id), &mut v)
+                        .placeholder("Uncategorized")
+                        .highlight_matches(true)
+                        .width((cell.rect.width() - 12.0).max(80.0))
+                        .items(self.cats.clone())
+                        .cleanable(true)
+                        .create(|s| s.trim().to_owned()),
+                );
+                if v.as_deref() == Some("") {
+                    v = None;
+                }
+                if v != t.category {
+                    self.changes.push(Change::Category(t.id, v));
+                }
+            }
             4 => {
                 match t.category.as_deref() {
                     Some(c) => cell.label(ui, c),
                     None => cell.label(ui, theme::muted("Uncategorized")),
                 };
+            }
+            5 if self.edit => {
+                let mut v = t.tags.clone();
+                ui.add(
+                    Combobox::multiple(("tx_tags", t.id), &mut v)
+                        .placeholder("Add a tag")
+                        .highlight_matches(true)
+                        .width((cell.rect.width() - 12.0).max(80.0))
+                        .items(self.tag_items.clone())
+                        .create(|s| bahi_core::tags::normalize(s).unwrap_or_default()),
+                );
+                v.retain(|g| !g.is_empty());
+                for g in v.iter().filter(|g| !t.tags.contains(g)) {
+                    self.changes.push(Change::AddTag(t.id, g.clone()));
+                }
+                for g in t.tags.iter().filter(|g| !v.contains(g)) {
+                    self.changes.push(Change::RemoveTag(t.id, g.clone()));
+                }
             }
             5 => {
                 let all = t.all_tags();

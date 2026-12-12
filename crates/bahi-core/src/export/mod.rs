@@ -35,6 +35,7 @@ pub fn collect(
     use crate::transfers::{Leg, match_own};
     let mut txs = Vec::new();
     let mut manual = store.manual_tags().map_err(|e| e.to_string())?;
+    let mut set_cat = store.manual_categories().map_err(|e| e.to_string())?;
     for a in store.accounts().map_err(|e| e.to_string())? {
         for (id, txn) in store.txns_with_ids(a.id).map_err(|e| e.to_string())? {
             let p = categorizer.categorize(&txn.narration);
@@ -44,7 +45,7 @@ pub fn collect(
                 auto_tags: tag_rules.tags_for(&txn.narration),
                 account_id: a.id,
                 merchant: p.map(|p| p.merchant.clone()),
-                category: p.map(|p| p.category.clone()),
+                category: set_cat.remove(&id).or_else(|| p.map(|p| p.category.clone())),
                 txn,
             });
         }

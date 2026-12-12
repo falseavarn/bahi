@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS txn_tags (
     tag    TEXT NOT NULL,
     PRIMARY KEY (txn_id, tag)
 );
+-- A category the user set on one row by hand. It wins over the pattern's category.
+CREATE TABLE IF NOT EXISTS txn_category (
+    txn_id   INTEGER PRIMARY KEY REFERENCES txns(id) ON DELETE CASCADE,
+    category TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS imports (
     id         INTEGER PRIMARY KEY,
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -413,6 +418,12 @@ impl Store {
                 params![old, new],
             )
             .map_err(e)?;
+        self.0
+            .execute(
+                "UPDATE txn_category SET category = ?2 WHERE category = ?1",
+                params![old, new],
+            )
+            .map_err(e)?;
         Ok(())
     }
 
@@ -422,8 +433,40 @@ impl Store {
             .0
             .execute("DELETE FROM patterns WHERE category = ?1", [name])?;
         self.0
+            .execute("DELETE FROM txn_category WHERE category = ?1", [name])?;
+        self.0
             .execute("DELETE FROM categories WHERE name = ?1", [name])?;
         Ok(n)
+    }
+
+    /// Categories set by hand on single rows, by row id.
+    pub fn manual_categories(&self) -> Result<HashMap<i64, String>> {
+        let mut q = self.0.prepare("SELECT txn_id, category FROM txn_category")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Set the category of one row by hand, and make the category if it is new.
+    /// `None` takes the hand-set category away, so the pattern's category shows again.
+    pub fn set_txn_category(&self, txn_id: i64, category: Option<&str>) -> std::result::Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        match category.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => {
+                self.keep_category(c).map_err(e)?;
+                self.0
+                    .execute(
+                        "INSERT INTO txn_category (txn_id, category) VALUES (?1, ?2)
+                         ON CONFLICT(txn_id) DO UPDATE SET category = excluded.category",
+                        params![txn_id, c],
+                    )
+                    .map_err(e)?;
+            }
+            None => {
+                self.0
+                    .execute("DELETE FROM txn_category WHERE txn_id = ?1", [txn_id])
+                    .map_err(e)?;
+            }
+        }
+        Ok(())
     }
 
     /// Tags each pattern adds, by pattern id.
@@ -445,7 +488,7 @@ impl Store {
         for t in tags {
             let n = tags::normalize(t).ok_or_else(|| {
                 format!(
-                    "\"{}\" is not a tag. A tag is 1 to {} characters with no comma.",
+                    "\"{}\" is not a tag. A tag is 1 to {} characters.",
                     t.trim(),
                     tags::MAX_LEN
                 )
@@ -482,7 +525,7 @@ impl Store {
     pub fn set_tag_patterns(&self, tag: &str, ids: &[i64]) -> std::result::Result<(), String> {
         let e = |e: rusqlite::Error| e.to_string();
         let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         self.0
             .execute("DELETE FROM pattern_tags WHERE tag = ?1", [&tag])
             .map_err(e)?;
@@ -504,7 +547,7 @@ impl Store {
         color: Option<&str>,
     ) -> std::result::Result<String, String> {
         let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         match color {
             Some(c) => self.set_tag_color(&tag, c)?,
             None => self.ensure_color(&tag).map_err(|e| e.to_string())?,
@@ -515,7 +558,7 @@ impl Store {
     /// Rename a tag everywhere. If the new name is already a tag the two merge.
     pub fn rename_tag(&self, old: &str, new: &str) -> std::result::Result<(), String> {
         let new = tags::normalize(new)
-            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         if new == old {
             return Ok(());
         }
@@ -636,7 +679,7 @@ impl Store {
     /// Add a tag to a row. The tag is cleaned first. A tag the row has already is not added twice.
     pub fn add_tag(&self, txn_id: i64, tag: &str) -> std::result::Result<(), String> {
         let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters with no comma.", tags::MAX_LEN))?;
+            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         self.0
             .execute(
                 "INSERT INTO txn_tags (txn_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
@@ -897,6 +940,27 @@ mod tests {
     }
 
     #[test]
+    fn a_row_category_set_by_hand_follows_renames_and_deletes() {
+        let st = Store::in_memory().unwrap();
+        st.0.execute_batch(
+            "INSERT INTO accounts (id, bank, customer_id, account_no) VALUES (1, 'hdfc', 'c', 'n');
+             INSERT INTO txns (id, account_id, date, narration, reference, amount, balance, nth)
+             VALUES (7, 1, '2026-01-01', 'X', '', -100, 900, 0);",
+        )
+        .unwrap();
+        st.set_txn_category(7, Some(" Gifts ")).unwrap();
+        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
+        assert!(st.categories().unwrap().iter().any(|c| c.0 == "Gifts"));
+        st.rename_category("Gifts", "Presents").unwrap();
+        assert_eq!(st.manual_categories().unwrap()[&7], "Presents");
+        st.set_txn_category(7, None).unwrap();
+        assert!(st.manual_categories().unwrap().is_empty());
+        st.set_txn_category(7, Some("Presents")).unwrap();
+        st.delete_category("Presents").unwrap();
+        assert!(st.manual_categories().unwrap().is_empty());
+    }
+
+    #[test]
     fn patterns_add_tags_and_tags_need_no_pattern() {
         let st = Store::in_memory().unwrap();
         let a = st.add_pattern("Lunch", "", "LUNCHSPOT").unwrap();
@@ -904,21 +968,21 @@ mod tests {
         st.set_pattern_tags(a, &["Team Lunch".into(), "work".into(), "work".into()])
             .unwrap();
         st.set_pattern_tags(b, &["work".into()]).unwrap();
-        assert_eq!(st.pattern_tags().unwrap()[&a], vec!["team lunch", "work"]);
+        assert_eq!(st.pattern_tags().unwrap()[&a], vec!["Team Lunch", "work"]);
         assert_eq!(st.patterns_of_tag("work").unwrap(), vec![a, b]);
         assert_eq!(st.tag_rules().unwrap().len(), 3);
-        assert!(st.set_pattern_tags(a, &["a,b".into()]).is_err());
+        assert!(st.set_pattern_tags(a, &["   ".into()]).is_err());
         // A pattern with no category does not categorize.
         let c = patterns::Categorizer::from_all(&st.patterns().unwrap()).unwrap();
         assert!(c.categorize("LUNCHSPOT").is_none());
         assert_eq!(c.categorize("CAFEX").unwrap().category, "Food");
         // Deleting a pattern drops its links, not the tag.
         st.delete_pattern(a).unwrap();
-        assert_eq!(st.patterns_of_tag("team lunch").unwrap(), Vec::<i64>::new());
-        assert!(st.tag_colors().unwrap().contains_key("team lunch"));
+        assert_eq!(st.patterns_of_tag("Team Lunch").unwrap(), Vec::<i64>::new());
+        assert!(st.tag_colors().unwrap().contains_key("Team Lunch"));
         // A tag with no pattern and no row.
         st.create_tag("Solo", Some("#112233")).unwrap();
-        assert_eq!(st.tag_colors().unwrap()["solo"], "#112233");
+        assert_eq!(st.tag_colors().unwrap()["Solo"], "#112233");
         st.rename_tag("work", "job").unwrap();
         assert_eq!(st.patterns_of_tag("job").unwrap(), vec![b]);
         assert!(!st.tag_colors().unwrap().contains_key("work"));

@@ -40,3 +40,16 @@ assets = [
   ["assets/icons/bahi.svg", "usr/share/icons/hicolor/scalable/apps/com.falseavarn.bahi.svg", "644"],
   ["../../LICENSE", "usr/share/doc/bahi/copyright", "644"],
 ]
+
+# RPM package: `cargo generate-rpm -p crates/bahi-ui`.
+[package.metadata.generate-rpm]
+name = "bahi"
+assets = [
+  { source = "../../target/release/bahi", dest = "/usr/bin/bahi", mode = "755" },
+  { source = "../../packaging/linux/com.falseavarn.bahi.desktop", dest = "/usr/share/applications/com.falseavarn.bahi.desktop", mode = "644" },
+  { source = "../../packaging/linux/com.falseavarn.bahi.metainfo.xml", dest = "/usr/share/metainfo/com.falseavarn.bahi.metainfo.xml", mode = "644" },
+  { source = "assets/icons/bahi-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/com.falseavarn.bahi.png", mode = "644" },
+  { source = "assets/icons/bahi-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/com.falseavarn.bahi.png", mode = "644" },
+  { source = "assets/icons/bahi.svg", dest = "/usr/share/icons/hicolor/scalable/apps/com.falseavarn.bahi.svg", mode = "644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/bahi/LICENSE", mode = "644", doc = false },
+]

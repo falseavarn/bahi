@@ -37,6 +37,10 @@ Store -> `export::collect` (categorize, match own transfers) -> `Report::build` 
 
 Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Pattern tags: `pattern_tags` joined to `patterns` (`Store::tag_rules`) -> `TagRules::tags_for(narration)` in `export::collect`. One pattern can add many tags, and a tag can have no pattern. Both reach `Tx::all_tags`, then the screens, reports and exports. A new tag gets a color in `Store::ensure_color` (`tags::suggest_color`), stored in `tag_colors`. A backup carries categories, patterns with their tags, hand tags (by row key) and colors.
 
+## Edit mode (Transactions)
+
+`transactions.rs` `Rows::cell` (Edit mode) collects `Change` values (`Category`, `AddTag`, `RemoveTag`) -> `Store::set_txn_category` (`txn_category`), `Store::add_tag`, `Store::remove_tag` -> `App::reload`. `export::collect` reads `Store::manual_categories` and lets it win over the pattern category. Inline create in `category_picker` and `tag_picker` (`patterns.rs`) saves the new name at once (`Store::add_category`, `Store::create_tag`) and reloads.
+
 ## Categories, patterns, tags (CRUD)
 
 UI (`patterns.rs` dialogs and confirms) -> `Store` (`add_category`, `rename_category`, `delete_category`, `add_pattern`, `update_pattern`, `delete_pattern`, `set_pattern_tags`, `set_tag_patterns`, `create_tag`, `rename_tag`, `delete_tag`) -> SQLite (`categories`, `patterns`, `pattern_tags`, `tag_colors`, `txn_tags`) -> `App::reload` -> `Data::load`. First open of an older database runs `Store::migrate` (version 1).
