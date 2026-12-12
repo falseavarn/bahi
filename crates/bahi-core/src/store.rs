@@ -10,6 +10,15 @@ use chrono::NaiveDate;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
+/// One change to one row, by row id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    /// `None` takes the hand-set category off, so the pattern's category shows again.
+    Category(i64, Option<String>),
+    AddTag(i64, String),
+    RemoveTag(i64, String),
+}
+
 pub struct Store(Connection);
 
 #[derive(Debug)]
@@ -439,6 +448,19 @@ impl Store {
         Ok(n)
     }
 
+    /// Apply a batch of row edits in one transaction: all of them, or none.
+    pub fn apply_edits(&self, edits: &[Edit]) -> std::result::Result<(), String> {
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        for e in edits {
+            match e {
+                Edit::Category(id, c) => self.set_txn_category(*id, c.as_deref())?,
+                Edit::AddTag(id, g) => self.add_tag(*id, g)?,
+                Edit::RemoveTag(id, g) => self.remove_tag(*id, g).map_err(|e| e.to_string())?,
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Categories set by hand on single rows, by row id.
     pub fn manual_categories(&self) -> Result<HashMap<i64, String>> {
         let mut q = self.0.prepare("SELECT txn_id, category FROM txn_category")?;
@@ -808,6 +830,62 @@ mod tests {
         assert_eq!(st.txns(a.account_id).unwrap().len(), 3);
     }
 
+    /// A year of rows with a debit, refund, debit pattern (one repeated key) on each month's last day.
+    fn year_rows() -> Vec<Txn> {
+        let mut rows = Vec::new();
+        let mut balance = 100_000;
+        for m in 1..=12u32 {
+            for (d, amount) in [(3, -500), (15, 2_000), (20, -750)] {
+                balance += amount;
+                rows.push(Txn {
+                    date: NaiveDate::from_ymd_opt(2026, m, d).unwrap(),
+                    narration: format!("m{m}d{d}"),
+                    reference: String::new(),
+                    amount,
+                    balance,
+                });
+            }
+            let last = NaiveDate::from_ymd_opt(2026, m, 28).unwrap();
+            for amount in [-100, 100, -100] {
+                balance += amount;
+                rows.push(Txn { date: last, narration: format!("m{m}x{amount}"), reference: String::new(), amount, balance });
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn yearly_and_monthly_statements_in_any_order_give_the_same_rows() {
+        use chrono::Datelike;
+        let rows = year_rows();
+        let month = |m: u32| -> Vec<Txn> {
+            rows.iter().filter(|t| t.date.month() == m).cloned().collect()
+        };
+        let all: Vec<_> = rows.iter().map(|t| (t.date, t.amount, t.balance)).collect();
+        // Monthly first, then the year; the year first, then the months; the months newest first.
+        let orders: [Vec<Option<u32>>; 3] = [
+            (1..=12).map(Some).chain([None]).collect(),
+            [None].into_iter().chain((1..=12).map(Some)).collect(),
+            (1..=12).rev().map(Some).chain([None]).collect(),
+        ];
+        for order in orders {
+            let mut st = Store::in_memory().unwrap();
+            let mut id = 0;
+            for step in order {
+                let txns = step.map_or_else(|| rows.clone(), month);
+                id = st.import(Bank::Hdfc, &statement(txns), "x").unwrap().account_id;
+            }
+            let got: Vec<_> = st.txns(id).unwrap().iter().map(|t| (t.date, t.amount, t.balance)).collect();
+            assert_eq!(got.len(), all.len(), "no row lost or doubled");
+            let mut want = all.clone();
+            want.sort_by_key(|r| r.0); // the store orders by date, then by arrival
+            let mut have = got.clone();
+            have.sort();
+            want.sort();
+            assert_eq!(have, want);
+        }
+    }
+
     #[test]
     fn repeated_date_amount_balance_rows_all_stay() {
         // Debit, refund, debit again on one day: the first and third rows share a key.
@@ -937,6 +1015,24 @@ mod tests {
                 .iter()
                 .all(|p| p.regex != "VETCLINIC")
         );
+    }
+
+    #[test]
+    fn a_batch_of_edits_is_all_or_nothing() {
+        let st = Store::in_memory().unwrap();
+        st.0.execute_batch(
+            "INSERT INTO accounts (id, bank, customer_id, account_no) VALUES (1, 'hdfc', 'c', 'n');
+             INSERT INTO txns (id, account_id, date, narration, reference, amount, balance, nth)
+             VALUES (7, 1, '2026-01-01', 'X', '', -100, 900, 0);",
+        )
+        .unwrap();
+        st.apply_edits(&[Edit::Category(7, Some("Gifts".into())), Edit::AddTag(7, "Q1".into())])
+            .unwrap();
+        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
+        assert_eq!(st.manual_tags().unwrap()[&7], vec!["Q1"]);
+        // The second edit fails (a blank tag), so the first must not stay.
+        assert!(st.apply_edits(&[Edit::Category(7, Some("Other".into())), Edit::AddTag(7, " ".into())]).is_err());
+        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
     }
 
     #[test]

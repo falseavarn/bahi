@@ -266,3 +266,15 @@ Reason: `TableCell::label` is not selectable. The narration cell in the Unclassi
 Reason: the founder asked for an RPM build.
 Decision: `[package.metadata.generate-rpm]` in `crates/bahi-ui/Cargo.toml`, same file list as the `.deb`. Build: `cargo build --release -p bahi-ui && cargo generate-rpm -p crates/bahi-ui -o dist/`.
 Limits: no `Requires` lines, not signed, not in the release workflow (the founder said not to touch the workflow yet).
+
+## 2026-12-13: Row edits are one batch in one transaction
+
+Reason: saving many row edits one by one on the UI thread froze the window.
+Decision: `store::Edit` (`Category`, `AddTag`, `RemoveTag`) and `Store::apply_edits` run a whole batch inside one SQL transaction: all of it or none. The app runs it on a worker thread (see the Transactions entry below).
+Alternative rejected: keep the single calls and only move them to a thread (a failure in the middle leaves half a change).
+
+## 2026-12-13: Yearly and monthly statements of one account overlap safely
+
+Reason: the founder asked if a yearly statement and monthly statements of the same account still give correct rows.
+Finding: `Store::import` keeps one row per `(account, date, amount, balance, nth)`. `nth` counts repeats of the same date, amount and balance inside one statement, so overlapping statements give the same key and the second import skips the row. Test `yearly_and_monthly_statements_in_any_order_give_the_same_rows` imports 12 months and the year in three orders, with a debit, refund, debit pattern on one day. Rows are never lost or doubled.
+Limits, checked in code but not with real overlapping PDFs: statements must cut at whole days (a statement that ends in the middle of a day can give a different `nth`). The account is found by bank, customer ID and account number, so the digits must be the same in both statements. The narration kept is the one of the first import.
