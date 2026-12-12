@@ -214,6 +214,27 @@ impl State {
         };
     }
 
+    /// Open the dialog for several rows. The regex is each row's guess, joined with `|`, for the user to edit.
+    pub fn start_from_many(&mut self, narrations: &[&str]) {
+        let Some(first) = narrations.first() else {
+            return;
+        };
+        let mut parts: Vec<String> = narrations.iter().map(|n| core::suggest(n)).collect();
+        parts.sort();
+        parts.dedup();
+        self.form = Form {
+            open: true,
+            sample: first.to_string(),
+            regex: if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                format!("(?:{})", parts.join("|"))
+            },
+            merchant: core::guess_merchant(first),
+            ..Default::default()
+        };
+    }
+
     /// Dev only: `BAHI_TAB=1..4` picks the tab, `BAHI_NEWPAT=1` opens the New pattern dialog.
     pub fn dev_hooks(&mut self) {
         match std::env::var("BAHI_TAB").ok().as_deref() {

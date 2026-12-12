@@ -284,3 +284,31 @@ Limits, checked in code but not with real overlapping PDFs: statements must cut 
 Reason: the founder asked for a date range on the dashboard.
 Decision: the range dropdown gains short presets (30 days, this month, 3 and 6 months) and "Pick dates", which shows a FastFrame range picker. The rows, the chart, the table and "Where it went" use `from` to `to`. The month and year projections still read all rows.
 Limits: the chosen range is not kept between runs. The picker was not clicked in a live window.
+
+## 2026-12-13: Transactions search filters, with suggestions
+
+Reason: the founder asked for parameters like `-amt:65 -narration:Sendhoor`, with a backslash to escape a leading dash and suggestions while typing.
+Decision: `search.rs`. A word that starts with `-` is a filter (`amt`, `narration`, `merchant`, `category`, `tag`, `date`, `type`). `\-text` searches for the text. With no filter in the box the plain search runs as before. Values with spaces go in quotes. `amt` is in rupees, ignores the sign, and takes `65`, `>500`, `100..500`. Each read filter shows as a chip that removes it. Unknown or value-less filters show a note and are left out. Suggestions are buttons; Tab takes the first (the box tells egui it wants Tab).
+Limits: Tab and the chips were not tried by hand; only the parser has tests.
+
+## 2026-12-13: Inline edits save in the background after a pause
+
+Reason: the window froze during a save, and a save fired while the person was still editing other cells.
+Decision: inline edits are staged and shown at once. They save after 1 s with no edit, no pointer on an edited row and no open menu. The save (open a second connection, `apply_edits`, `Data::load`) runs on a worker thread, one at a time. A failed save restores the stored values and shows the error.
+Limits: edits staged in the last second are lost if the window is closed. The single tag add in the old detail pane is gone.
+
+## 2026-12-13: Bulk change needs Apply; pick rows by checkbox or Ctrl-click
+
+Reason: the founder did not want a change to apply the moment a field changed.
+Decision: the bulk card is always on screen in Edit mode (same height with no row ticked, so the table does not jump). Fields: category, "use pattern category", add tags, remove tags. Apply sends one batch. Discard clears the fields. The header warns when ticked rows are hidden by a filter; a bulk change still applies to them.
+Rejected: auto-apply on each pick (too easy to change many rows by mistake).
+
+## 2026-12-13: Detail pane becomes a View-mode inspector
+
+Reason: the pane repeated what Edit mode does and took 180 px.
+Decision: in View mode a card under the table shows date, account, reference, the full narration (selectable) and read-only tags, with Make a rule, Edit tags and close. Edit mode hides it.
+
+## 2026-12-13: Layout fixes found with screenshots
+
+Reason: dev screenshots (`BAHI_SHOT`, now with `BAHI_EDIT=n` and `BAHI_SEARCH=text` hooks) showed View/Edit short of the right edge, a 240 px bulk card and a hidden-row count mismatch.
+Decision: egui `Sides` for the filter bar and the edit strip, with a fixed-width box for the View/Edit control (it takes the width it is offered). The bulk fields sit in one row. The totals share the chip row.

@@ -39,7 +39,9 @@ Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Pattern t
 
 ## Edit mode (Transactions)
 
-`transactions.rs` `Rows::cell` (Edit mode) collects `Change` values (`Category`, `AddTag`, `RemoveTag`) -> `Store::set_txn_category` (`txn_category`), `Store::add_tag`, `Store::remove_tag` -> `App::reload`. `export::collect` reads `Store::manual_categories` and lets it win over the pattern category. Inline create in `category_picker` and `tag_picker` (`patterns.rs`) saves the new name at once (`Store::add_category`, `Store::create_tag`) and reloads.
+`transactions.rs` `Rows::cell` (Edit mode) reports `Change` values. Inline ones go into `State::pending_cat` and `pending_tags` (the cells show them at once). `transactions::tick` (every frame) waits until the person has paused for 1 s (the pointer on an edited row or an open menu counts as busy; leaving Edit mode or the screen, or "Save now", saves at once), builds `store::Edit` values and calls `App::save_edits`. That spawns a worker thread: it opens its own `Store`, runs `Store::apply_edits` in one transaction, runs `Data::load`, and sends the new `Data` back over `save_rx`. `App::finish_saves` swaps it in and calls `State::saved`. One save runs at a time. The bulk card stages `Bulk` fields and runs the same path when Apply is pressed. `export::collect` reads `Store::manual_categories` and lets it win over the pattern category. Inline create in `category_picker` and `tag_picker` (`patterns.rs`) saves the new name at once (`Store::add_category`, `Store::create_tag`) and reloads on the UI thread.
+
+Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-narration:` and others); `Query::matches` runs per row; `search::suggest` lists names and values for the word being typed.
 
 ## Categories, patterns, tags (CRUD)
 
