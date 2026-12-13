@@ -33,6 +33,4 @@ The first start of 0.1 moves the old folder (`<data dir>/bahi`) to the new place
 ## Open before the first release
 
 * The Privacy Policy section for Bahi on falseavarn.com.
-* A GitHub remote for this repository. There is none now.
-* The workflow was never run. Test it with `workflow_dispatch` first.
 * The Windows build was never run on Windows.
