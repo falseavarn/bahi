@@ -18,10 +18,18 @@ pub enum Edit {
     Reset(i64),
 }
 
-pub struct Store(pub(crate) Connection, Option<Progress>);
+pub struct Store(pub(crate) Connection, Option<Watcher>);
 
-/// Told how many rows of a long change are done, and how many there are.
-type Progress = Box<dyn Fn(usize, usize) + Send>;
+/// What a change is doing right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// A new step, in words for the user.
+    Task(String),
+    /// How many items of the current step are done, and how many there are.
+    Count(usize, usize),
+}
+
+type Watcher = Box<dyn Fn(Progress) + Send>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -150,15 +158,24 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    /// Watch the long changes: the rules on all rows, an import and a batch of row edits.
-    pub fn on_progress(&mut self, f: impl Fn(usize, usize) + Send + 'static) {
+    /// Watch what the changes do, step by step.
+    pub fn on_progress(&mut self, f: impl Fn(Progress) + Send + 'static) {
         self.1 = Some(Box::new(f));
     }
 
-    pub(crate) fn step(&self, done: usize, of: usize) {
+    fn tell(&self, p: Progress) {
         if let Some(f) = &self.1 {
-            f(done, of);
+            f(p);
         }
+    }
+
+    /// A new step starts.
+    pub fn say(&self, task: impl Into<String>) {
+        self.tell(Progress::Task(task.into()));
+    }
+
+    pub(crate) fn step(&self, done: usize, of: usize) {
+        self.tell(Progress::Count(done, of));
     }
 
     /// Make the tables of a new database. A database from an older Bahi is refused and left
@@ -284,6 +301,33 @@ impl Store {
     /// Add a statement. The account is made on first use. Rows already stored are skipped.
     /// `source` is the file name, for the import log.
     pub fn import(&mut self, bank: Bank, s: &Statement, source: &str) -> Result<Import> {
+        self.say(format!("Adding {} rows from {source}", s.txns.len()));
+        // The transaction borrows the connection, so the watcher moves out for the loop.
+        let watcher = self.1.take();
+        let result = self.insert_rows(bank, s, source, &watcher);
+        self.1 = watcher;
+        let (account_id, added, skipped) = result?;
+        self.say(format!(
+            "Added {added} new rows, {skipped} were already stored"
+        ));
+        if added > 0 {
+            self.apply_rules(false)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        }
+        Ok(Import {
+            account_id,
+            added,
+            skipped,
+        })
+    }
+
+    fn insert_rows(
+        &mut self,
+        bank: Bank,
+        s: &Statement,
+        source: &str,
+        watcher: &Option<Watcher>,
+    ) -> Result<(i64, usize, usize)> {
         let tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO accounts (bank, customer_id, account_no) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
@@ -301,7 +345,10 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
             )?;
             let mut seen: HashMap<(NaiveDate, i64, i64), i64> = HashMap::new();
-            for t in &s.txns {
+            for (i, t) in s.txns.iter().enumerate() {
+                if let Some(f) = watcher {
+                    f(Progress::Count(i + 1, s.txns.len()));
+                }
                 let nth = seen
                     .entry((t.date, t.amount, t.balance))
                     .and_modify(|n| *n += 1)
@@ -323,15 +370,7 @@ impl Store {
             params![account_id, source, added as i64, skipped as i64],
         )?;
         tx.commit()?;
-        if added > 0 {
-            self.apply_rules(false)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        }
-        Ok(Import {
-            account_id,
-            added,
-            skipped,
-        })
+        Ok((account_id, added, skipped))
     }
 
     pub fn rec_groups(&self) -> Result<Vec<String>> {

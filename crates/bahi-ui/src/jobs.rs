@@ -1,13 +1,13 @@
 //! Every change to the database runs here, on one worker thread, in the order it was asked for,
-//! so the window never waits. A progress bar shows the job that runs.
+//! so the window never waits. A card lists the steps of the job that runs, with their results.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
 
-use bahi_core::store::Store;
-use eframe::egui::{self, vec2};
+use bahi_core::store::{Progress, Store};
+use eframe::egui::{self, RichText, vec2};
+use egui_phosphor::regular as icon;
 
 use crate::data::Data;
 use crate::{App, theme};
@@ -17,12 +17,31 @@ type Work = Box<dyn FnOnce(&mut Store) -> Result<String, String> + Send>;
 /// What the screen does when the change is back. `true` when it worked.
 type After = Box<dyn FnOnce(&mut App, bool)>;
 
-/// A job that takes less than this shows no bar, so quick saves do not flash.
-const SHOW_AFTER: Duration = Duration::from_millis(150);
+/// How long the card of a finished job stays, in seconds.
+const STAYS: f64 = 4.0;
+/// A long job (a restore) has many steps. The card shows the last ones.
+const SHOWN: usize = 7;
 
 enum Msg {
-    Step(usize, usize),
+    /// The job at the front of the queue starts.
+    Start,
+    Progress(Progress),
     Done(Result<(String, Box<Data>), String>),
+}
+
+struct Step {
+    text: String,
+    count: Option<(usize, usize)>,
+}
+
+/// What the running job, or the last one, has done.
+struct Card {
+    title: String,
+    steps: Vec<Step>,
+    /// Set when the job is back: did it work, and the error if not.
+    end: Option<Result<(), String>>,
+    /// The frame time when the card first showed the end.
+    ended_at: Option<f64>,
 }
 
 pub struct Queue {
@@ -30,9 +49,7 @@ pub struct Queue {
     rx: Receiver<Msg>,
     /// The label and follow-up of each job not back yet. The first one runs now.
     waiting: VecDeque<(String, After)>,
-    /// How far the running job is, when it can tell.
-    part: Option<f32>,
-    since: Option<Instant>,
+    card: Option<Card>,
     /// Set on the first frame, so the worker can ask for a repaint.
     pub ctx: egui::Context,
 }
@@ -46,8 +63,7 @@ impl Queue {
             tx,
             rx,
             waiting: VecDeque::new(),
-            part: None,
-            since: None,
+            card: None,
             ctx: egui::Context::default(),
         }
     }
@@ -62,21 +78,29 @@ impl Queue {
 fn worker(path: &str, work: Receiver<(egui::Context, Work)>, done: Sender<Msg>) {
     let mut store: Option<Store> = None;
     for (ctx, work) in work {
+        let _ = done.send(Msg::Start);
+        ctx.request_repaint();
         let result = (|| {
             if store.is_none() {
                 store = Some(Store::open(path).map_err(|e| e.to_string())?);
             }
             let s = store.as_mut().ok_or("The database did not open.")?;
             let (tx, repaint, last) = (done.clone(), ctx.clone(), Cell::new(usize::MAX));
-            s.on_progress(move |n, of| {
-                // One message for each percent is enough.
-                let percent = n * 100 / of.max(1);
-                if last.replace(percent) != percent {
-                    let _ = tx.send(Msg::Step(n, of));
-                    repaint.request_repaint();
+            s.on_progress(move |p| {
+                // For a count, one message for each percent is enough.
+                if let Progress::Count(n, of) = p {
+                    let percent = n * 100 / of.max(1);
+                    if last.replace(percent) == percent && n != of {
+                        return;
+                    }
+                } else {
+                    last.set(usize::MAX);
                 }
+                let _ = tx.send(Msg::Progress(p));
+                repaint.request_repaint();
             });
             let said = work(s)?;
+            s.say("Reloading the screens");
             Ok((said, Box::new(Data::load(s)?)))
         })();
         let _ = done.send(Msg::Done(result));
@@ -105,7 +129,6 @@ impl App {
         self.queue
             .waiting
             .push_back((label.into(), Box::new(after)));
-        self.queue.since.get_or_insert_with(Instant::now);
     }
 
     /// A change with nothing to do after it.
@@ -117,21 +140,42 @@ impl App {
         self.run(label, work, |_, _| {});
     }
 
-    /// Take in what the worker finished. Called every frame.
+    /// Take in what the worker reported. Called every frame.
     pub fn finish_queue(&mut self) {
         while let Ok(msg) = self.queue.rx.try_recv() {
             let result = match msg {
-                Msg::Step(n, of) => {
-                    self.queue.part = Some(n as f32 / of.max(1) as f32);
+                Msg::Start => {
+                    self.queue.card = self.queue.waiting.front().map(|(label, _)| Card {
+                        title: label.clone(),
+                        steps: Vec::new(),
+                        end: None,
+                        ended_at: None,
+                    });
+                    continue;
+                }
+                Msg::Progress(p) => {
+                    let Some(card) = &mut self.queue.card else {
+                        continue;
+                    };
+                    match p {
+                        Progress::Task(text) => card.steps.push(Step { text, count: None }),
+                        Progress::Count(n, of) => {
+                            if let Some(step) = card.steps.last_mut() {
+                                step.count = Some((n, of));
+                            }
+                        }
+                    }
                     continue;
                 }
                 Msg::Done(result) => result,
             };
-            self.queue.part = None;
             let Some((_, after)) = self.queue.waiting.pop_front() else {
                 continue;
             };
             let ok = result.is_ok();
+            if let Some(card) = &mut self.queue.card {
+                card.end = Some(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            }
             match result {
                 Ok((said, data)) => {
                     self.set_data(*data);
@@ -143,49 +187,98 @@ impl App {
             }
             after(self, ok);
         }
-        if !self.queue.busy() {
-            self.queue.since = None;
-        }
     }
 
-    /// A card at the bottom of the window. It floats, so nothing on the screen moves.
-    pub fn progress_bar(&self, ctx: &egui::Context) {
-        let reading = self.reading();
-        let (label, part) = match self.queue.waiting.front() {
-            Some((label, _)) => {
-                let shown = self.queue.since.is_some_and(|t| t.elapsed() >= SHOW_AFTER);
-                if !shown {
-                    ctx.request_repaint_after(SHOW_AFTER);
-                    return;
-                }
-                let more = self.queue.waiting.len() - 1;
-                let label = match more {
-                    0 => label.clone(),
-                    n => format!("{label}, {n} more waiting"),
-                };
-                (label, self.queue.part)
+    /// A card at the bottom left. It floats and takes no clicks, so nothing on the screen moves
+    /// or gets blocked.
+    pub fn progress_card(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if let Some(card) = &mut self.queue.card
+            && card.end.is_some()
+        {
+            let since = *card.ended_at.get_or_insert(now);
+            if now - since > STAYS {
+                self.queue.card = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    STAYS - (now - since) + 0.05,
+                ));
             }
-            None if reading => ("Reading the statement".to_string(), None),
-            None => return,
-        };
+        }
+        // A statement is read before its job starts, and cannot say how far it is.
+        let reading = self.reading_names();
+        if self.queue.card.is_none() && reading.is_empty() {
+            return;
+        }
         egui::Area::new(egui::Id::unique("progress"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -16.0))
+            .interactable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(64.0, -16.0))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(theme::RAISED)
                     .show(ui, |ui| {
-                        ui.set_width(280.0);
-                        ui.label(label);
-                        let bar = egui::ProgressBar::new(part.unwrap_or(1.0))
-                            .desired_height(6.0)
-                            .fill(theme::ACTIVE);
-                        // With no measure of the work, the bar only moves to show life.
-                        ui.add(match part {
-                            Some(_) => bar.fill(theme::EMBER),
-                            None => bar.animate(true),
-                        });
+                        ui.set_width(320.0);
+                        match &self.queue.card {
+                            Some(card) => show_card(ui, card, self.queue.waiting.len()),
+                            None => {
+                                ui.label(RichText::new("Importing").strong());
+                                for name in &reading {
+                                    line(
+                                        ui,
+                                        icon::ARROW_RIGHT,
+                                        theme::EMBER,
+                                        &format!("Reading {name}"),
+                                    );
+                                }
+                            }
+                        }
                     });
             });
+    }
+}
+
+fn line(ui: &mut egui::Ui, mark: &str, color: egui::Color32, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(mark).color(color).size(13.0));
+        ui.add(egui::Label::new(RichText::new(text).size(13.0)).wrap());
+    });
+}
+
+fn show_card(ui: &mut egui::Ui, card: &Card, waiting: usize) {
+    ui.label(RichText::new(&card.title).strong());
+    let skip = card.steps.len().saturating_sub(SHOWN);
+    if skip > 0 {
+        ui.label(theme::muted(format!("{skip} earlier steps done")).size(12.0));
+    }
+    for (i, step) in card.steps.iter().enumerate().skip(skip) {
+        let current = i + 1 == card.steps.len();
+        let (mark, color) = match &card.end {
+            None if current => (icon::ARROW_RIGHT, theme::EMBER),
+            Some(Err(_)) if current => (icon::X, theme::WARN),
+            _ => (icon::CHECK, theme::CREDIT),
+        };
+        line(ui, mark, color, &step.text);
+        // A bar only where there is a real count, and only while it runs.
+        if let Some((n, of)) = step.count
+            && current
+            && card.end.is_none()
+        {
+            ui.add(
+                egui::ProgressBar::new(n as f32 / of.max(1) as f32)
+                    .desired_height(6.0)
+                    .fill(theme::EMBER),
+            );
+            ui.label(theme::muted(format!("{n} of {of}")).size(12.0));
+        }
+    }
+    match &card.end {
+        Some(Err(e)) => line(ui, icon::X, theme::WARN, e),
+        Some(Ok(())) => line(ui, icon::CHECK, theme::CREDIT, "Done"),
+        // `waiting` counts the running job too.
+        None if waiting > 1 => {
+            ui.label(theme::muted(format!("{} more waiting", waiting - 1)).size(12.0));
+        }
+        None => {}
     }
 }

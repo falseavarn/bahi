@@ -37,9 +37,9 @@ Store -> `export::collect` (stored category and tags, merchant from the `Sorter`
 Each row holds its own `category` and tags (`txn_tags`). Two sources write them:
 
 1. Rules: `Store::apply_rules(false)` after an import or a change to patterns or rules. Edited rows stay as they are.
-2. Hand: the Transactions screen -> `Store::apply_edits`. The row becomes `edited`. `Edit::Reset` clears `edited` and runs the rules on the row.
+2. Hand: the Transactions screen -> `Store::apply_edits`. The row becomes `edited`. `Edit::Reset` runs the rules on the row: all of them on a row never edited, only the user's on an edited one.
 
-"Apply rules to all rows" (`apply_rules(true)`) changes all rows and clears `edited`. A new tag gets a color in `Store::ensure_color`, stored in `tag_colors`.
+"Apply rules to all rows" (`apply_rules(true)`) runs all rules on rows never edited, and only the user's rules on edited rows. `edited` stays set. A new tag gets a color in `Store::ensure_color`, stored in `tag_colors`.
 
 ## Edit mode (Transactions)
 
@@ -67,4 +67,4 @@ A change that works sets `App::done`. A failure sets `App::error`. `App::toasts`
 
 ## Job queue
 
-All changes to the database go through `App::run` (`jobs.rs`). One worker thread with its own `Store` runs them in the order they were asked. After each job it runs `Data::load` and sends the result back. `App::finish_queue` shows the new data, then runs the follow-up of the screen (close a form, untick rows). When a job fails, the form stays open. `Store::on_progress` reports the rows that `apply_rules` and `apply_edits` have done, and `App::progress_bar` shows them. The screens still read the store on the UI thread.
+All changes to the database go through `App::run` (`jobs.rs`). One worker thread with its own `Store` runs them in the order they were asked. After each job it runs `Data::load` and sends the result back. `App::finish_queue` shows the new data, then runs the follow-up of the screen (close a form, untick rows). When a job fails, the form stays open. `Store::on_progress` reports each step by name (`Progress::Task`) and the rows done (`Progress::Count`). `App::progress_card` lists the steps at the bottom left and keeps them for 4 s. The screens still read the store on the UI thread.

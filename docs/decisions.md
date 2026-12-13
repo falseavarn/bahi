@@ -430,3 +430,15 @@ Rejected: one thread for each change (two writers at the same time). A bar insid
 
 Reason: the founder wants to run the rules from Edit mode.
 Decision: with ticked rows, "Run rules" drops their hand edits and sorts them. It asks for a second press when a ticked row was edited by hand. With no ticked row, it sorts all rows that were not edited by hand.
+
+## 2026-12-13: A job lists its steps
+
+Reason: the founder wants to see what happens, not one label and a bar that repeats.
+Decision: the store names each step. The card shows the steps with their results, and a bar only for a step that has a count. It stays 4 s after the job.
+Replaces: the bar that showed after 150 ms.
+
+## 2026-12-13: System rules never change an edited row
+
+Reason: the founder wants only their own rules to run on rows they edited.
+Decision: an explicit run ("Run rules", "Let rules decide", "Apply rules to all rows") runs only user rules on an edited row. A user rule sets its category and adds its tags. The row stays edited. Automatic runs still skip edited rows.
+Rejected: user rules on edited rows at each automatic run (a hand change would be undone at once).

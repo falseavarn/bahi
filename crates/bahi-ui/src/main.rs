@@ -246,11 +246,14 @@ impl App {
         self.recurring.stale();
     }
 
-    /// A statement is being read.
-    pub fn reading(&self) -> bool {
+    /// The files being read right now.
+    pub fn reading_names(&self) -> Vec<String> {
         self.jobs
             .iter()
-            .any(|j| matches!(j.state, JobState::Reading))
+            .filter(|j| matches!(j.state, JobState::Reading))
+            .filter_map(|j| j.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Save row edits. Does nothing while a save of row edits waits.
@@ -259,8 +262,12 @@ impl App {
             return;
         }
         self.saving = true;
+        let label = match edits.len() {
+            1 => "Saving 1 row change".to_string(),
+            n => format!("Saving {n} row changes"),
+        };
         self.run(
-            "Saving rows",
+            &label,
             move |s| s.apply_edits(&edits).map(|()| said.to_string()),
             |app, ok| {
                 app.saving = false;
@@ -335,7 +342,7 @@ impl App {
         let out = counts.clone();
         let rows = st.txns.len();
         self.run(
-            "Importing rows",
+            &format!("Importing {name}"),
             move |s| {
                 let result = s.import(bank, &st, &name).map_err(|e| e.to_string());
                 let said = result
@@ -463,7 +470,7 @@ impl App {
             Screen::Accounts => accounts::show(self, ui),
         });
         patterns::popups(self, &ctx);
-        self.progress_bar(&ctx);
+        self.progress_card(&ctx);
         self.toasts(&ctx);
         keep_lists_above_dialogs(&ctx);
     }

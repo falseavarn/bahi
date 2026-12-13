@@ -393,6 +393,11 @@ impl Store {
         {
             let s = &mut *self;
             let mut out = Restored::default();
+            s.say(format!(
+                "Restoring {} tag colors and {} categories",
+                b.tag_colors.len(),
+                b.categories.len()
+            ));
             // A color the user already chose here is kept.
             let have = s.tag_colors().map_err(e)?;
             for c in &b.tag_colors {
@@ -408,7 +413,13 @@ impl Store {
                 }
             }
             // Patterns, then rules, so the rows that come next are sorted at once.
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                s.say(format!(
+                    "Restoring pattern {} of {}: \"{}\"",
+                    i + 1,
+                    groups.len(),
+                    g.label
+                ));
                 match s.find_pattern(&g.label).map_err(e)? {
                     Some(id) => {
                         let have = s
@@ -429,7 +440,8 @@ impl Store {
                     }
                 }
             }
-            for r in rules {
+            for (i, r) in rules.iter().enumerate() {
+                s.say(format!("Restoring rule {} of {}", i + 1, rules.len()));
                 let mut patterns = Vec::new();
                 for label in &r.patterns {
                     patterns.push(s.find_pattern(label).map_err(e)?.ok_or_else(|| {

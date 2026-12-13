@@ -2,7 +2,7 @@
 //!
 //! A row keeps its own category (`txns.category`, NULL is Uncategorized) and its tags
 //! (`txn_tags`). Rules fill them in. A row that the user changed by hand (`txns.edited`) is left
-//! alone by rules, until `apply_rules(true)` puts the rules on every row again.
+//! alone by rules. `apply_rules(true)` and `Edit::Reset` run only the user's rules on it.
 
 use crate::{
     Txn, patterns,
@@ -205,6 +205,10 @@ impl Store {
         let regexes = clean_regexes(regexes)?;
         let label = self.check_label(label, 0)?;
         self.atomic(|| {
+            self.say(format!(
+                "Creating pattern \"{label}\" with {} regexes",
+                regexes.len()
+            ));
             self.0
                 .execute("INSERT INTO pattern_groups (label) VALUES (?1)", [&label])
                 .map_err(db)?;
@@ -226,6 +230,10 @@ impl Store {
         let regexes = clean_regexes(regexes)?;
         let label = self.check_label(label, id)?;
         self.atomic(|| {
+            self.say(format!(
+                "Saving pattern \"{label}\" with {} regexes",
+                regexes.len()
+            ));
             self.0
                 .execute(
                     "UPDATE pattern_groups SET label = ?2, builtin = 0 WHERE id = ?1",
@@ -247,25 +255,40 @@ impl Store {
         })
     }
 
-    /// Add one regex to an existing pattern. A regex the pattern has already is not added twice.
+    /// Add one regex to a pattern, then run the rules.
     pub fn add_regex(&self, id: i64, regex: &str) -> Res<()> {
-        let regex = clean_regexes(&[regex.to_string()])?.remove(0);
+        self.add_regexes(id, std::slice::from_ref(&regex.to_string()))
+    }
+
+    /// Add the regexes a pattern does not have yet, then run the rules once.
+    pub fn add_regexes(&self, id: i64, regexes: &[String]) -> Res<()> {
+        let regexes = clean_regexes(regexes)?;
         self.atomic(|| {
-            let have: i64 = self
-                .0
-                .query_row(
-                    "SELECT COUNT(*) FROM patterns WHERE group_id = ?1 AND regex = ?2",
-                    params![id, regex],
-                    |r| r.get(0),
-                )
-                .map_err(db)?;
-            if have == 0 {
+            let label = self.label_of(id);
+            let mut added = 0;
+            for regex in &regexes {
+                let have: i64 = self
+                    .0
+                    .query_row(
+                        "SELECT COUNT(*) FROM patterns WHERE group_id = ?1 AND regex = ?2",
+                        params![id, regex],
+                        |r| r.get(0),
+                    )
+                    .map_err(db)?;
+                if have > 0 {
+                    self.say(format!("\"{label}\" has {regex} already"));
+                    continue;
+                }
+                self.say(format!("Adding {regex} to \"{label}\""));
                 self.0
                     .execute(
                         "INSERT INTO patterns (group_id, regex) VALUES (?1, ?2)",
                         params![id, regex],
                     )
                     .map_err(db)?;
+                added += 1;
+            }
+            if added > 0 {
                 self.0
                     .execute("UPDATE pattern_groups SET builtin = 0 WHERE id = ?1", [id])
                     .map_err(db)?;
@@ -274,9 +297,24 @@ impl Store {
         })
     }
 
+    /// The label of a pattern, for a message.
+    fn label_of(&self, id: i64) -> String {
+        self.0
+            .query_row(
+                "SELECT label FROM pattern_groups WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
+    }
+
     /// The pattern goes, and the rules that take no other pattern. Returns how many rules went.
     pub fn delete_pattern(&self, id: i64) -> Res<usize> {
         self.atomic(|| {
+            self.say(format!(
+                "Removing pattern \"{}\" and updating its rules",
+                self.label_of(id)
+            ));
             let count = || {
                 self.0
                     .query_row("SELECT COUNT(*) FROM rules", [], |r| r.get::<_, i64>(0))
@@ -327,6 +365,7 @@ impl Store {
             return Err("Pick two or more patterns to combine.".into());
         }
         let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.say(format!("Joining {} patterns into \"{label}\"", parts.len()));
         // Keep the pattern that already has the name.
         let keep = parts
             .iter()
@@ -400,6 +439,7 @@ impl Store {
     /// pattern lacks. Returns how many things were added.
     pub fn restore_builtins(&self) -> Res<usize> {
         self.atomic(|| {
+            self.say("Adding the built-in patterns and rules that are missing");
             let n = self.insert_builtins().map_err(db)?;
             self.apply_rules(false)?;
             Ok(n)
@@ -551,6 +591,7 @@ impl Store {
     pub fn add_rule(&self, patterns: &[i64], steps: &[Step]) -> Res<i64> {
         let steps = self.check_rule(patterns, steps)?;
         self.atomic(|| {
+            self.say("Writing the new flow");
             let pos: i64 = self
                 .0
                 .query_row(
@@ -576,6 +617,7 @@ impl Store {
     pub fn update_rule(&self, id: i64, patterns: &[i64], steps: &[Step]) -> Res<()> {
         let steps = self.check_rule(patterns, steps)?;
         self.atomic(|| {
+            self.say("Writing the changed flow");
             self.0
                 .execute("UPDATE rules SET changed = builtin WHERE id = ?1", [id])
                 .map_err(db)?;
@@ -599,6 +641,11 @@ impl Store {
     /// Disable a flow, or enable it again.
     pub fn set_rule_off(&self, id: i64, off: bool) -> Res<()> {
         self.atomic(|| {
+            self.say(if off {
+                "Turning the flow off"
+            } else {
+                "Turning the flow on"
+            });
             self.0
                 .execute("UPDATE rules SET off = ?2 WHERE id = ?1", params![id, off])
                 .map_err(db)?;
@@ -617,6 +664,10 @@ impl Store {
             .find(|s| merchant.as_deref() == Some(s.merchant.as_str()))
             .ok_or("This flow did not come with the app.")?;
         self.atomic(|| {
+            self.say(format!(
+                "Restoring the system flow for \"{}\"",
+                seed.merchant
+            ));
             let pattern = match self.find_pattern(&seed.merchant).map_err(db)? {
                 Some(p) => p,
                 None => {
@@ -641,6 +692,7 @@ impl Store {
 
     pub fn delete_rule(&self, id: i64) -> Res<()> {
         self.atomic(|| {
+            self.say("Removing the flow");
             self.0
                 .execute("DELETE FROM rules WHERE id = ?1", [id])
                 .map_err(db)?;
@@ -662,6 +714,7 @@ impl Store {
         };
         // Give every rule of the class its list position, then swap the two.
         self.atomic(|| {
+            self.say("Changing the run order");
             let class: Vec<i64> = rules
                 .iter()
                 .filter(|r| r.builtin == rules[i].builtin)
@@ -701,6 +754,7 @@ impl Store {
         let tag = tags::normalize(tag)
             .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         self.atomic(|| {
+            self.say(format!("Setting the rules that add the tag \"{tag}\""));
             for mut r in self.rules().map_err(db)? {
                 let has = rules::gives(&r.steps).tags.contains(&tag);
                 let want = ids.contains(&r.id);
@@ -763,6 +817,7 @@ impl Store {
         if name.is_empty() {
             return Err("A category needs a name.".into());
         }
+        self.say(format!("Adding category \"{name}\""));
         let n: i64 = self
             .0
             .query_row(
@@ -786,6 +841,9 @@ impl Store {
         if new == old {
             return Ok(());
         }
+        self.say(format!(
+            "Renaming category \"{old}\" to \"{new}\" in rules and rows"
+        ));
         let taken: i64 = self
             .0
             .query_row(
@@ -817,6 +875,7 @@ impl Store {
     /// of rules that gave it.
     pub fn delete_category(&self, name: &str) -> Res<usize> {
         self.atomic(|| {
+            self.say(format!("Removing category \"{name}\" from rules and rows"));
             let n = self
                 .categories()
                 .map_err(db)?
@@ -885,32 +944,56 @@ impl Store {
         Sorter::new(&self.patterns().map_err(db)?, &self.rules().map_err(db)?)
     }
 
-    /// Put the rules on the rows. With `all` false only rows the user never edited change.
-    /// With `all` true every row gets what the rules say, and hand edits are lost. Returns how
-    /// many rows changed.
+    /// Run the rules on the rows that were not edited by hand. With `all`, also run the user's
+    /// own rules on the edited rows. Returns the number of rows that changed.
     pub fn apply_rules(&self, all: bool) -> Res<usize> {
+        self.run_rules(&|_| all)
+    }
+
+    /// Run every rule on each row the user never edited. On an edited row that `wanted` names,
+    /// run only the user's rules: a system rule never changes what the user set.
+    fn run_rules(&self, wanted: &dyn Fn(&Stored) -> bool) -> Res<usize> {
+        self.say("Reading the patterns and rules");
         let sorter = self.sorter()?;
+        let mut own = self.rules().map_err(db)?;
+        own.retain(|r| !r.builtin);
+        let mine = Sorter::new(&self.patterns().map_err(db)?, &own)?;
+        self.say("Reading the rows");
         let rows = self.stored_rows().map_err(db)?;
         self.atomic(|| {
             let mut changed = 0;
-            let todo: Vec<_> = rows.iter().filter(|r| all || !r.edited).collect();
+            let todo: Vec<_> = rows.iter().filter(|r| !r.edited || wanted(r)).collect();
+            self.say(format!("Checking {} rows against the rules", todo.len()));
             for (i, r) in todo.iter().enumerate() {
                 self.step(i + 1, todo.len());
-                let s = sorter.sort(&r.txn);
-                if s.category == r.category && s.tags == r.tags && !r.edited {
+                let (category, tags) = if r.edited {
+                    // A user rule sets its category and adds its tags. The rest stays.
+                    let s = mine.sort(&r.txn);
+                    let mut tags = r.tags.clone();
+                    tags.extend(s.tags);
+                    tags.sort();
+                    tags.dedup();
+                    (s.category.or_else(|| r.category.clone()), tags)
+                } else {
+                    let s = sorter.sort(&r.txn);
+                    (s.category, s.tags)
+                };
+                let mut had = r.tags.clone();
+                had.sort();
+                if category == r.category && tags == had {
                     continue;
                 }
                 self.0
                     .execute(
-                        "UPDATE txns SET category = ?2, edited = 0 WHERE id = ?1",
-                        params![r.id, s.category],
+                        "UPDATE txns SET category = ?2 WHERE id = ?1",
+                        params![r.id, category],
                     )
                     .map_err(db)?;
-                if s.tags != r.tags {
+                if tags != had {
                     self.0
                         .execute("DELETE FROM txn_tags WHERE txn_id = ?1", [r.id])
                         .map_err(db)?;
-                    for t in &s.tags {
+                    for t in &tags {
                         self.0
                             .execute(
                                 "INSERT INTO txn_tags (txn_id, tag) VALUES (?1, ?2)",
@@ -921,31 +1004,48 @@ impl Store {
                 }
                 changed += 1;
             }
+            self.say(format!("{changed} rows got a new category or tags"));
+            let edited = todo.iter().filter(|r| r.edited).count();
+            if edited > 0 {
+                self.say(format!("Ran only your rules on {edited} rows you edited"));
+            }
+            if rows.len() > todo.len() {
+                let kept = rows.len() - todo.len();
+                self.say(format!("Left {kept} rows you edited by hand as they are"));
+            }
             Ok(changed)
         })
     }
 
     /// Apply a batch of row edits in one step: all of them, or none. Each edit marks its row as
-    /// edited by hand, except `Reset`, which gives the row back to the rules.
+    /// edited by hand, except `Reset`, which runs the rules on the row: all of them on a row never edited, only the
+    /// user's on an edited one.
     pub fn apply_edits(&self, edits: &[Edit]) -> Res<()> {
         self.atomic(|| {
-            let mut reset = false;
+            let mut rows: Vec<i64> = edits
+                .iter()
+                .map(|e| match e {
+                    Edit::Category(id, _)
+                    | Edit::AddTag(id, _)
+                    | Edit::RemoveTag(id, _)
+                    | Edit::Reset(id) => *id,
+                })
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            self.say(format!("Changing {} rows", rows.len()));
+            let mut reset = Vec::new();
             for (i, e) in edits.iter().enumerate() {
                 self.step(i + 1, edits.len());
                 match e {
                     Edit::Category(id, c) => self.set_txn_category(*id, c.as_deref())?,
                     Edit::AddTag(id, g) => self.add_tag(*id, g)?,
                     Edit::RemoveTag(id, g) => self.remove_tag(*id, g).map_err(db)?,
-                    Edit::Reset(id) => {
-                        self.0
-                            .execute("UPDATE txns SET edited = 0 WHERE id = ?1", [id])
-                            .map_err(db)?;
-                        reset = true;
-                    }
+                    Edit::Reset(id) => reset.push(*id),
                 }
             }
-            if reset {
-                self.apply_rules(false)?;
+            if !reset.is_empty() {
+                self.run_rules(&|r| reset.contains(&r.id))?;
             }
             Ok(())
         })
@@ -1016,6 +1116,7 @@ impl Store {
     pub fn create_tag(&self, tag: &str, color: Option<&str>) -> Res<String> {
         let tag = tags::normalize(tag)
             .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
+        self.say(format!("Adding tag \"{tag}\""));
         match color {
             Some(c) => self.set_tag_color(&tag, c)?,
             None => self.ensure_color(&tag).map_err(db)?,
@@ -1031,6 +1132,9 @@ impl Store {
             return Ok(());
         }
         self.atomic(|| {
+            self.say(format!(
+                "Renaming tag \"{old}\" to \"{new}\" in rules and rows"
+            ));
             for table in ["txn_tags", "tag_colors"] {
                 self.0
                     .execute(
@@ -1056,6 +1160,7 @@ impl Store {
     /// The tag leaves every row, every rule and the color list.
     pub fn delete_tag(&self, tag: &str) -> Res<()> {
         self.atomic(|| {
+            self.say(format!("Removing tag \"{tag}\" from rules and rows"));
             self.rewrite_rules(&mut |_, tags| tags.retain(|t| t != tag))?;
             for table in ["txn_tags", "tag_colors"] {
                 self.0
@@ -1095,6 +1200,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Progress;
     use crate::{Statement, bank::Bank};
 
     /// Three rows: a Swiggy debit of 900, a Swiggy debit of 90, and a shop debit.
@@ -1234,19 +1340,29 @@ mod tests {
         assert_eq!(rows[0].category.as_deref(), Some("Gifts"));
         assert_eq!(rows[1].category.as_deref(), Some("Meals"));
         assert_eq!(rows[1].tags, ["eat"]);
-        // Apply to all gives the row back to the rules.
+        // Apply to all runs the user's rule on the edited row too. The hand tag stays.
         assert_eq!(s.apply_rules(true).unwrap(), 1);
         let r = &s.stored_rows().unwrap()[0];
-        assert!(!r.edited);
-        assert_eq!(
-            (r.category.as_deref(), &r.tags[..]),
-            (Some("Meals"), &["eat".to_string()][..])
-        );
-        // Reset one row.
+        assert!(r.edited);
+        assert_eq!(r.category.as_deref(), Some("Meals"));
+        assert_eq!(r.tags, ["Q1", "eat"]);
+        // Reset on one row does the same.
         s.set_txn_category(id, None).unwrap();
         assert_eq!(cats(&s)[0], None);
         s.apply_edits(&[Edit::Reset(id)]).unwrap();
         assert_eq!(cats(&s)[0].as_deref(), Some("Meals"));
+    }
+
+    #[test]
+    fn system_rules_leave_an_edited_row_alone() {
+        let s = store();
+        let id = s.stored_rows().unwrap()[0].id;
+        // The first row is a Swiggy row, which a system rule puts in Food.
+        s.set_txn_category(id, Some("Gifts")).unwrap();
+        assert_eq!(s.apply_rules(true).unwrap(), 0);
+        s.apply_edits(&[Edit::Reset(id)]).unwrap();
+        let r = &s.stored_rows().unwrap()[0];
+        assert_eq!((r.category.as_deref(), r.edited), (Some("Gifts"), true));
     }
 
     #[test]
@@ -1373,15 +1489,29 @@ mod tests {
     }
 
     #[test]
-    fn running_the_rules_reports_how_far_it_is() {
+    fn a_change_says_each_step_and_counts_the_rows() {
         let mut s = store();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = seen.clone();
-        s.on_progress(move |n, of| out.lock().unwrap().push((n, of)));
-        s.apply_rules(true).unwrap();
-        let seen = seen.lock().unwrap();
+        s.on_progress(move |p| out.lock().unwrap().push(p));
+        let p = s.add_pattern("Zed", &["ZZZ".into()]).unwrap();
+        s.add_regexes(p, &["YYY".into(), "ZZZ".into()]).unwrap();
         let of = s.stored_rows().unwrap().len();
-        assert_eq!((seen.len(), seen.last()), (of, Some(&(of, of))));
+        let seen = seen.lock().unwrap();
+        let tasks: Vec<&str> = seen
+            .iter()
+            .filter_map(|p| match p {
+                Progress::Task(t) => Some(t.as_str()),
+                Progress::Count(..) => None,
+            })
+            .collect();
+        assert!(tasks.contains(&"Creating pattern \"Zed\" with 1 regexes"));
+        assert!(tasks.contains(&"Adding YYY to \"Zed\""));
+        assert!(tasks.contains(&"\"Zed\" has ZZZ already"));
+        assert!(seen.contains(&Progress::Count(of, of)));
+        // Two regexes, one run of the rules. A new pattern has no rule, so it runs none.
+        let checks = tasks.iter().filter(|t| t.starts_with("Checking")).count();
+        assert_eq!(checks, 1);
     }
 
     #[test]

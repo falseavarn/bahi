@@ -609,7 +609,7 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         Pending::ApplyAll { edited } => (
             "Apply the rules to every row?",
             format!(
-                "Every row gets the category and tags that the rules give. {} you edited by hand will lose those edits.",
+                "Rows you never edited get what all rules give. {} you edited get only what your own rules give. System rules leave them alone.",
                 plural(*edited, "row", "rows")
             ),
             "Apply to all rows",
@@ -646,8 +646,16 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let combined = matches!(pending, Pending::Combine { .. });
+    let title = match &pending {
+        Pending::Pattern { label, .. } => format!("Deleting pattern {label}"),
+        Pending::Combine { label, .. } => format!("Combining patterns into {label}"),
+        Pending::Category { name, .. } => format!("Deleting category {name}"),
+        Pending::Tag { name } => format!("Deleting tag {name}"),
+        Pending::Rule { .. } => "Deleting a flow".to_string(),
+        Pending::ApplyAll { .. } => "Applying the rules to all rows".to_string(),
+    };
     app.run(
-        "Saving",
+        &title,
         move |s| {
             match pending {
                 Pending::Pattern { id, .. } => s.delete_pattern(id).map(|_| ()),
@@ -930,23 +938,35 @@ fn do_act(app: &mut App, act: Option<Act>) {
             app.patterns.tab = Tab::Rules;
             app.patterns.rule_form = RuleForm::edit(r);
         }
-        Act::ToggleRule(id, off) => app.change("Saving", move |s| {
-            s.set_rule_off(id, off)?;
-            Ok(if off {
-                "Flow turned off"
+        Act::ToggleRule(id, off) => app.change(
+            if off {
+                "Turning a flow off"
             } else {
-                "Flow turned on"
-            }
-            .into())
-        }),
+                "Turning a flow on"
+            },
+            move |s| {
+                s.set_rule_off(id, off)?;
+                Ok(if off {
+                    "Flow turned off"
+                } else {
+                    "Flow turned on"
+                }
+                .into())
+            },
+        ),
         Act::RestoreRule(id) => app.change("Restoring the flow", move |s| {
             s.restore_rule(id)?;
             Ok("Flow restored".into())
         }),
         Act::DeleteRule(id) => app.patterns.confirm = Some(Pending::Rule { id }),
-        Act::MoveRule(id, up) => app.change("Saving", move |s| {
-            s.move_rule(id, up).map(|_| String::new())
-        }),
+        Act::MoveRule(id, up) => app.change(
+            if up {
+                "Moving a flow earlier"
+            } else {
+                "Moving a flow later"
+            },
+            move |s| s.move_rule(id, up).map(|_| String::new()),
+        ),
         Act::NewRule(category) => {
             app.patterns.tab = Tab::Rules;
             let mut f = RuleForm::new();
@@ -1482,7 +1502,7 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
         only_mine(ui, &mut app.patterns.mine, "Hide the built-in rules");
         apply_all = ui
             .add(fastframe_ui::Button::new("Apply rules to all rows").small())
-            .on_hover_text("Rules change only rows you never edited. This also puts the rules on rows you edited by hand.")
+            .on_hover_text("Rules change only rows you never edited. This also runs your own rules on rows you edited.")
             .clicked();
     });
     theme::hint(
@@ -1908,14 +1928,17 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
             (None, None) => format!("Pattern {} added", f.label.trim()),
         };
         let (editing, label) = (f.editing, f.label.clone());
+        let title = match (editing, &existing) {
+            (Some(_), _) => format!("Saving pattern {label}"),
+            (None, Some((_, to))) => format!("Adding to pattern {to}"),
+            (None, None) => format!("Creating pattern {label}"),
+        };
         app.run(
-            "Saving the pattern",
+            &title,
             move |s| {
                 match (editing, existing) {
                     (Some(id), _) => s.update_pattern(id, &label, &list),
-                    (None, Some((id, _))) => {
-                        s.atomic(|| list.iter().try_for_each(|r| s.add_regex(id, r)))
-                    }
+                    (None, Some((id, _))) => s.add_regexes(id, &list),
                     (None, None) => s.add_pattern(&label, &list).map(|_| ()),
                 }
                 .map(|()| said)
@@ -2499,8 +2522,13 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
         let (mut patterns, steps) = (f.patterns.clone(), f.flow());
         let new = f.new_pattern.then(|| (f.label.clone(), f.regex.clone()));
         let (editing, name, colors) = (f.editing, f.name.clone(), f.colors.clone());
+        let title = match (editing, name.trim()) {
+            (Some(_), "") => "Saving the flow".to_string(),
+            (None, "") => "Creating a flow".to_string(),
+            (_, name) => format!("Saving flow {name}"),
+        };
         app.run(
-            "Saving the flow",
+            &title,
             // One step: the new pattern, categories and tags are made only when the rule is.
             move |s| {
                 s.atomic(|| {
@@ -2572,7 +2600,7 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
         let (old, name) = (f.old.clone(), f.name.clone());
         let chosen = name.trim().to_string();
         app.run(
-            "Saving the category",
+            &format!("Saving category {chosen}"),
             move |s| {
                 match &old {
                     Some(old) => s.rename_category(old, &name),
@@ -2681,7 +2709,7 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
             f.color.clone(),
         );
         app.run(
-            "Saving the tag",
+            &format!("Saving tag {}", typed.trim()),
             move |s| {
                 let name = match &old {
                     Some(old) => {
@@ -2978,7 +3006,7 @@ fn apply(app: &mut App, action: Option<Action>) {
         Action::Add { regex, merchant } => {
             let key = key_of(app);
             app.run(
-                "Saving the pattern",
+                &format!("Naming rows as {merchant}"),
                 move |s| {
                     match s.find_pattern(&merchant).map_err(|e| e.to_string())? {
                         Some(id) => s.add_regex(id, &regex),
@@ -3061,10 +3089,10 @@ enum ColorAction {
 
 fn apply_color(app: &mut App, action: Option<ColorAction>) {
     match action {
-        Some(ColorAction::Set(tag, hex)) => app.change("Saving", move |s| {
+        Some(ColorAction::Set(tag, hex)) => app.change("Saving the tag color", move |s| {
             s.set_tag_color(&tag, &hex).map(|()| String::new())
         }),
-        Some(ColorAction::Clear(tag)) => app.change("Saving", move |s| {
+        Some(ColorAction::Clear(tag)) => app.change("Clearing the tag color", move |s| {
             s.clear_tag_color(&tag)
                 .map(|_| String::new())
                 .map_err(|e| e.to_string())

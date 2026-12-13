@@ -719,7 +719,7 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
             let n = ids.len();
             let label = match (confirm, n) {
                 (true, _) => format!(
-                    "Drop hand edits of {by_hand} {}?",
+                    "Run your rules on {by_hand} edited {}?",
                     if by_hand == 1 { "row" } else { "rows" }
                 ),
                 (false, 0) => "Run rules".to_string(),
@@ -731,7 +731,7 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
                 .on_hover_text(if n == 0 {
                     "Sort all rows again. Rows you edited by hand stay as they are."
                 } else {
-                    "Give the ticked rows the category and tags of the rules"
+                    "Run the rules on the ticked rows. Rows you edited get only your own rules."
                 })
                 .clicked();
             if saving {
@@ -755,21 +755,24 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
     );
     app.transactions.flush_now |= flush;
     if run && by_hand > 0 && !confirm {
-        // Hand edits would be lost, so it takes a second press.
+        // Your rules can replace a hand edit, so it takes a second press.
         app.transactions.confirm_run = true;
     } else if run {
         app.transactions.confirm_run = false;
         if ids.is_empty() {
-            app.change("Running the rules", |s| {
+            app.change("Running the rules on all rows", |s| {
                 s.apply_rules(false)
                     .map(|n| format!("Rules ran. {n} rows changed."))
             });
         } else {
             let said = format!("Rules ran on {} rows", ids.len());
-            app.change("Running the rules", move |s| {
-                let edits: Vec<Edit> = ids.into_iter().map(Edit::Reset).collect();
-                s.apply_edits(&edits).map(|()| said)
-            });
+            app.change(
+                &format!("Running the rules on {} rows", ids.len()),
+                move |s| {
+                    let edits: Vec<Edit> = ids.into_iter().map(Edit::Reset).collect();
+                    s.apply_edits(&edits).map(|()| said)
+                },
+            );
         }
     }
 }
@@ -872,7 +875,14 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                 });
                 ui.vertical(|ui| {
                     ui.label(theme::muted("Add tags"));
-                    crate::patterns::tag_picker(ui, "bulk_add", &mut s.bulk.add, &app.data, "None", 200.0);
+                    crate::patterns::tag_picker(
+                        ui,
+                        "bulk_add",
+                        &mut s.bulk.add,
+                        &app.data,
+                        "None",
+                        200.0,
+                    );
                 });
                 ui.vertical(|ui| {
                     ui.label(theme::muted("Remove tags"));
@@ -892,7 +902,9 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                         fastframe_ui::Toggle::new(&mut s.bulk.reset, "Let rules decide")
                             .style(&fastframe_ui::toggle_styles::Checkbox),
                     )
-                    .on_hover_text("Drop the hand edits of these rows, so the rules set their category and tags again");
+                    .on_hover_text(
+                        "Run the rules on these rows. Rows you edited get only your own rules.",
+                    );
                 });
             });
             s.bulk.remove.retain(|g| !g.is_empty());
@@ -905,10 +917,17 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                     ui.add(theme::primary_button(&label)).clicked()
                 } else {
                     ui.add_enabled(false, fastframe_ui::Button::new(&label))
-                        .on_disabled_hover_text(if busy { "Wait for the save to finish" } else { "Choose a change first" });
+                        .on_disabled_hover_text(if busy {
+                            "Wait for the save to finish"
+                        } else {
+                            "Choose a change first"
+                        });
                     false
                 };
-                if ui.add_enabled(staged && !busy, fastframe_ui::Button::new("Discard")).clicked() {
+                if ui
+                    .add_enabled(staged && !busy, fastframe_ui::Button::new("Discard"))
+                    .clicked()
+                {
                     s.bulk = Bulk::default();
                 }
                 if s.bulk_saving {

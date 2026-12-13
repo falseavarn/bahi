@@ -495,26 +495,46 @@ fn a_flow_is_saved_with_params_and_no_pattern() {
 }
 
 #[test]
-fn run_rules_takes_hand_edits_back_after_a_second_press() {
+fn run_rules_puts_only_your_rules_on_edited_rows_after_a_second_press() {
     let mut w = Win::new();
     let ids: Vec<i64> = w.app.data.txs.iter().map(|t| t.id).collect();
     w.app.store.set_txn_category(ids[0], Some("Mine")).unwrap();
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Cafe", &["CAFEBLUE".into()])
+        .unwrap();
+    w.app
+        .store
+        .add_rule(&[cafe], &Step::simple("", "Yours", &[]))
+        .unwrap();
     w.app.reload();
     w.app.screen = Screen::Transactions;
     w.app.transactions.tick_for_test(&ids);
-    w.click("Run rules on 3 rows");
-    assert!(w.app.data.txs.iter().any(|t| t.edited));
-    w.click("Drop hand edits of 1 row?");
-    assert!(
+    let edited = |w: &Win| {
         w.app
             .data
             .txs
             .iter()
-            .all(|t| !t.edited && t.category.is_none()),
+            .find(|t| t.id == ids[0])
+            .unwrap()
+            .clone()
+    };
+    w.click("Run rules on 3 rows");
+    assert_eq!(edited(&w).category.as_deref(), Some("Mine"));
+    w.click("Run your rules on 1 edited row?");
+    let row = edited(&w);
+    assert_eq!(
+        (row.category.as_deref(), row.edited),
+        (Some("Yours"), true),
         "{:?}",
         w.app.error
     );
     w.find("Rules ran on 3 rows");
+    // The card names the job and its steps.
+    w.find("Running the rules on 3 rows");
+    w.find("Ran only your rules on 1 rows you edited");
+    w.find("Reloading the screens");
 }
 
 #[test]

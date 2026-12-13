@@ -145,7 +145,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     screen(app, ui);
     for (work, then) in std::mem::take(&mut app.recurring.asked) {
         app.run(
-            "Saving",
+            "Saving recurring groups",
             move |s| work(s).map(|()| String::new()),
             |app, ok| {
                 if ok {
