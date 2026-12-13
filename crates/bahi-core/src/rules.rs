@@ -13,10 +13,10 @@ use crate::{
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 
-/// One box of a rule's flow.
+/// One box of a rule's flow. `P` names a pattern: its id in the store, its label in a backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Step {
+pub enum Step<P = i64> {
     /// Give a category ('' for none) and tags.
     Add {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -24,19 +24,23 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tags: Vec<String>,
     },
-    /// Rows that fit `when`, like `-amt:>500 -type:debit`, take `yes`. The others take `no`.
+    /// Rows that fit take `yes`, the others take `no`. A row fits when it matches one of
+    /// `patterns` (any row when there are none) and `when`, like `-amt:>500 -type:debit`.
     If {
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        patterns: Vec<P>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         when: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        yes: Vec<Step>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        no: Vec<Step>,
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        yes: Vec<Step<P>>,
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        no: Vec<Step<P>>,
     },
 }
 
-impl Step {
+impl<P> Step<P> {
     /// The flow of a plain rule: one condition (or none), one result.
-    pub fn simple(when: &str, category: &str, tags: &[String]) -> Vec<Step> {
+    pub fn simple(when: &str, category: &str, tags: &[String]) -> Vec<Step<P>> {
         let add = Step::Add {
             category: category.into(),
             tags: tags.to_vec(),
@@ -44,6 +48,7 @@ impl Step {
         match when.trim() {
             "" => vec![add],
             when => vec![Step::If {
+                patterns: vec![],
                 when: when.into(),
                 yes: vec![add],
                 no: vec![],
@@ -52,43 +57,100 @@ impl Step {
     }
 }
 
-/// Every category and tag some box of the flow gives, and every condition. Each once, in the
-/// order of the boxes.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Gives {
+/// The flow with its patterns named another way. `f` gives `None` for a pattern that is gone.
+/// An If box whose patterns are all gone can match no row, so its "no" boxes take its place.
+pub fn map_patterns<P, Q: PartialEq>(
+    steps: &[Step<P>],
+    f: &impl Fn(&P) -> Option<Q>,
+) -> Vec<Step<Q>> {
+    let mut out = Vec::new();
+    for s in steps {
+        match s {
+            Step::Add { category, tags } => out.push(Step::Add {
+                category: category.clone(),
+                tags: tags.clone(),
+            }),
+            Step::If {
+                patterns,
+                when,
+                yes,
+                no,
+            } => {
+                let mut to: Vec<Q> = Vec::new();
+                for q in patterns.iter().filter_map(f) {
+                    if !to.contains(&q) {
+                        to.push(q);
+                    }
+                }
+                if to.is_empty() && !patterns.is_empty() {
+                    out.extend(map_patterns(no, f));
+                } else {
+                    out.push(Step::If {
+                        patterns: to,
+                        when: when.clone(),
+                        yes: map_patterns(yes, f),
+                        no: map_patterns(no, f),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every category and tag some box of the flow gives, and every condition and pattern its If
+/// boxes test. Each once, in the order of the boxes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gives<P = i64> {
     pub categories: Vec<String>,
     pub tags: Vec<String>,
     pub conditions: Vec<String>,
+    pub patterns: Vec<P>,
 }
 
-pub fn gives(steps: &[Step]) -> Gives {
-    fn walk(steps: &[Step], out: &mut Gives) {
-        let put = |list: &mut Vec<String>, v: &String| {
-            if !v.is_empty() && !list.contains(v) {
-                list.push(v.clone());
-            }
-        };
+pub fn gives<P: Clone + PartialEq>(steps: &[Step<P>]) -> Gives<P> {
+    fn put<T: Clone + PartialEq>(list: &mut Vec<T>, v: &T) {
+        if !list.contains(v) {
+            list.push(v.clone());
+        }
+    }
+    fn walk<P: Clone + PartialEq>(steps: &[Step<P>], out: &mut Gives<P>) {
         for s in steps {
             match s {
                 Step::Add { category, tags } => {
-                    put(&mut out.categories, category);
+                    if !category.is_empty() {
+                        put(&mut out.categories, category);
+                    }
                     tags.iter().for_each(|t| put(&mut out.tags, t));
                 }
-                Step::If { when, yes, no } => {
-                    put(&mut out.conditions, when);
+                Step::If {
+                    patterns,
+                    when,
+                    yes,
+                    no,
+                } => {
+                    patterns.iter().for_each(|p| put(&mut out.patterns, p));
+                    if !when.is_empty() {
+                        put(&mut out.conditions, when);
+                    }
                     walk(yes, out);
                     walk(no, out);
                 }
             }
         }
     }
-    let mut out = Gives::default();
+    let mut out = Gives {
+        categories: vec![],
+        tags: vec![],
+        conditions: vec![],
+        patterns: vec![],
+    };
     walk(steps, &mut out);
     out
 }
 
 /// Change every box that gives something, then drop the boxes that give nothing.
-pub fn edit_adds(steps: &mut Vec<Step>, f: &mut impl FnMut(&mut String, &mut Vec<String>)) {
+pub fn edit_adds<P>(steps: &mut Vec<Step<P>>, f: &mut impl FnMut(&mut String, &mut Vec<String>)) {
     for s in steps.iter_mut() {
         match s {
             Step::Add { category, tags } => f(category, tags),
@@ -102,7 +164,7 @@ pub fn edit_adds(steps: &mut Vec<Step>, f: &mut impl FnMut(&mut String, &mut Vec
 }
 
 /// Drop the boxes that give nothing: an empty result, or a branch with nothing on either side.
-pub fn prune(steps: &mut Vec<Step>) {
+pub fn prune<P>(steps: &mut Vec<Step<P>>) {
     for s in steps.iter_mut() {
         if let Step::If { yes, no, .. } = s {
             prune(yes);
@@ -143,8 +205,12 @@ pub struct Rule {
     pub patterns: Vec<i64>,
     /// The flow a row of those patterns goes through.
     pub steps: Vec<Step>,
-    /// Came with the app. Changing it makes it the user's.
+    /// A system flow: it came with the app. The user's flows run before it.
     pub builtin: bool,
+    /// Disabled: it sorts no row.
+    pub off: bool,
+    /// A system flow that the user edited. It can be restored.
+    pub changed: bool,
 }
 
 /// The built-in patterns and the rule for each, with ids 1, 2, 3 and so on. The store keeps its
@@ -165,6 +231,8 @@ pub fn builtin() -> (Vec<Pattern>, Vec<Rule>) {
             patterns: vec![id],
             steps: Step::simple("", &s.category, &[]),
             builtin: true,
+            off: false,
+            changed: false,
         });
     }
     (groups, rules)
@@ -192,13 +260,16 @@ enum Node {
         tags: Vec<String>,
     },
     If {
+        /// Indices into the sorter's patterns. `any` is set when the box names no pattern.
+        groups: Vec<usize>,
+        any: bool,
         when: RuleFilter,
         yes: Vec<Node>,
         no: Vec<Node>,
     },
 }
 
-fn compile(steps: &[Step]) -> Result<Vec<Node>, String> {
+fn compile(steps: &[Step], all: &[Pattern]) -> Result<Vec<Node>, String> {
     steps
         .iter()
         .map(|s| {
@@ -207,17 +278,27 @@ fn compile(steps: &[Step]) -> Result<Vec<Node>, String> {
                     category: category.clone(),
                     tags: tags.clone(),
                 },
-                Step::If { when, yes, no } => Node::If {
+                Step::If {
+                    patterns,
+                    when,
+                    yes,
+                    no,
+                } => Node::If {
+                    groups: (0..all.len())
+                        .filter(|i| patterns.contains(&all[*i].id))
+                        .collect(),
+                    any: patterns.is_empty(),
                     when: RuleFilter::parse(when)?,
-                    yes: compile(yes)?,
-                    no: compile(no)?,
+                    yes: compile(yes, all)?,
+                    no: compile(no, all)?,
                 },
             })
         })
         .collect()
 }
 
-fn run(steps: &[Node], t: &Txn, out: &mut Sorted) {
+/// `hit[i]` says that pattern `i` matches the row.
+fn run(steps: &[Node], t: &Txn, hit: &[bool], out: &mut Sorted) {
     for s in steps {
         match s {
             Node::Add { category, tags } => {
@@ -226,7 +307,16 @@ fn run(steps: &[Node], t: &Txn, out: &mut Sorted) {
                 }
                 out.tags.extend(tags.iter().cloned());
             }
-            Node::If { when, yes, no } => run(if when.matches(t) { yes } else { no }, t, out),
+            Node::If {
+                groups,
+                any,
+                when,
+                yes,
+                no,
+            } => {
+                let fits = (*any || groups.iter().any(|&g| hit[g])) && when.matches(t);
+                run(if fits { yes } else { no }, t, hit, out);
+            }
         }
     }
 }
@@ -249,7 +339,7 @@ impl Sorter {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut compiled = Vec::new();
-        for r in rules {
+        for r in rules.iter().filter(|r| !r.off) {
             let at: Vec<usize> = (0..groups.len())
                 .filter(|i| r.patterns.contains(&groups[*i].id))
                 .collect();
@@ -258,7 +348,7 @@ impl Sorter {
             }
             compiled.push(Compiled {
                 groups: at,
-                steps: compile(&r.steps)?,
+                steps: compile(&r.steps, groups)?,
             });
         }
         Ok(Sorter {
@@ -294,7 +384,7 @@ impl Sorter {
         };
         for c in &self.rules {
             if c.groups.iter().any(|&g| hit[g]) {
-                run(&c.steps, t, &mut out);
+                run(&c.steps, t, &hit, &mut out);
             }
         }
         out.tags.sort();
@@ -359,6 +449,8 @@ mod tests {
                 &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
             ),
             builtin: false,
+            off: false,
+            changed: false,
         }
     }
 
@@ -419,10 +511,12 @@ mod tests {
         };
         let steps = vec![
             Step::If {
+                patterns: vec![],
                 when: "-amt:>500".into(),
                 yes: vec![
                     add("Treats", "big"),
                     Step::If {
+                        patterns: vec![],
                         when: "-type:credit".into(),
                         yes: vec![add("", "back")],
                         no: vec![],
@@ -443,6 +537,41 @@ mod tests {
         assert_eq!(out(90_000), ("Treats".into(), "back big seen".into()));
         assert_eq!(out(-100), ("Food".into(), "seen small".into()));
         assert_eq!(from_text(&to_text(&steps)).unwrap(), steps);
+    }
+
+    #[test]
+    fn an_if_box_splits_the_patterns_of_a_rule() {
+        let tag = |p: i64, t: &str| Step::If {
+            patterns: vec![p],
+            when: String::new(),
+            yes: Step::simple("", "", &[t.to_string()]),
+            no: vec![],
+        };
+        let mut r = rule(1, 1, "", "", &[]);
+        r.patterns = vec![1, 2, 3];
+        r.steps = Step::simple("", "Rent", &[]);
+        r.steps
+            .extend([tag(1, "rent"), tag(2, "cook"), tag(3, "net")]);
+        let g = [
+            group(1, "R", "RENT"),
+            group(2, "C", "COOK"),
+            group(3, "N", "NET"),
+        ];
+        let s = Sorter::new(&g, &[r.clone()]).unwrap();
+        for (n, t) in [("RENT", "rent"), ("COOK", "cook"), ("NET", "net")] {
+            let x = s.sort(&txn(n, -1));
+            assert_eq!(
+                (x.category.as_deref(), x.tags),
+                (Some("Rent"), vec![t.to_string()])
+            );
+        }
+        // A pattern that is gone can match nothing, so its box leaves.
+        let left = map_patterns(&r.steps, &|p| (*p != 2).then_some(*p));
+        assert_eq!(left.len(), 3);
+        assert_eq!(gives(&left).patterns, [1, 3]);
+        r.off = true;
+        let s = Sorter::new(&g, &[r]).unwrap();
+        assert_eq!(s.sort(&txn("RENT", -1)).category, None);
     }
 
     #[test]

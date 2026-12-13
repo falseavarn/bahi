@@ -86,7 +86,13 @@ CREATE TABLE IF NOT EXISTS rules (
     patterns TEXT NOT NULL,
     -- The flow of boxes, as TOML (`rules::Step`).
     steps    TEXT NOT NULL,
-    builtin  INTEGER NOT NULL DEFAULT 0
+    builtin  INTEGER NOT NULL DEFAULT 0,
+    -- Disabled by the user.
+    off      INTEGER NOT NULL DEFAULT 0,
+    -- A system flow that the user edited.
+    changed  INTEGER NOT NULL DEFAULT 0,
+    -- The merchant of the seed line that a system flow came from.
+    seed     TEXT
 );
 CREATE TABLE IF NOT EXISTS tag_colors (
     tag   TEXT PRIMARY KEY,
@@ -154,6 +160,7 @@ impl Store {
             // Tables added later within one version.
             store.0.execute_batch(SCHEMA)?;
             store.rules_to_flows()?;
+            store.add_flow_columns()?;
             return Ok(store);
         }
         if old > 0 {
@@ -225,6 +232,36 @@ impl Store {
             )?;
         }
         tx.commit()
+    }
+
+    /// Columns that came after the flows. A system flow from an earlier database learns which
+    /// seed line it came from, so it can be restored.
+    fn add_flow_columns(&self) -> Result<()> {
+        for column in [
+            "off INTEGER NOT NULL DEFAULT 0",
+            "changed INTEGER NOT NULL DEFAULT 0",
+            "seed TEXT",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let has: bool = self.0.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('rules') WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !has {
+                self.0
+                    .execute_batch(&format!("ALTER TABLE rules ADD COLUMN {column}"))?;
+            }
+        }
+        for s in crate::patterns::seed() {
+            self.0.execute(
+                "UPDATE rules SET seed = ?1 WHERE builtin = 1 AND seed IS NULL AND EXISTS (
+                     SELECT 1 FROM pattern_groups g
+                     WHERE g.label = ?1 AND g.id = json_extract(rules.patterns, '$[0]'))",
+                [&s.merchant],
+            )?;
+        }
+        Ok(())
     }
 
     /// Add a statement. The account is made on first use. Rows already stored are skipped.
@@ -844,8 +881,33 @@ mod tests {
                 rules[0].steps,
                 Step::simple("-amt:>5", "Food", &["treat".into()])
             );
+            assert!(!rules[0].off && !rules[0].changed);
             store.delete_rule(9).unwrap();
         }
+    }
+
+    #[test]
+    fn flows_saved_before_disable_get_the_new_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE rules;
+             CREATE TABLE rules (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL,
+                 patterns TEXT NOT NULL, steps TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO pattern_groups (id, label) VALUES (4, 'Swiggy');
+             INSERT INTO rules VALUES (9, 0, '[4]', '', 1);
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let rule = &store.rules().unwrap()[0];
+        assert!(rule.builtin && !rule.off && !rule.changed);
+        // The system flow knows its seed line, so it can be restored.
+        store.restore_rule(9).unwrap();
+        assert_eq!(
+            store.rules().unwrap()[0].steps,
+            Step::simple("", "Food", &[])
+        );
     }
 
     #[test]

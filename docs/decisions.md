@@ -379,3 +379,20 @@ Reason: the founder wants rules like a pipeline, with filters that branch and bo
 Decision: `rules::Step` is `Add` (category, tags) or `If` (condition, `yes`, `no`). Boxes run top to bottom. The first category that a row gets stays, and all tags add up. The editor is a tree that the app lays out, with a row count on each box. Each rule keeps its own flow and its place in the list. `rules.steps` holds the flow as TOML and replaces `filter`, `category` and `rule_tags`. `Store::open` converts an older table. A backup still reads the old rule keys.
 Rejected: a free node canvas and one flow for all rules (the founder chose the tree and one flow for each rule). JSON for the flow (it needs a new dependency).
 Replaces: "A rule takes a list of patterns" for the `filter` and `category` columns.
+
+## 2026-12-13: Flows are edited in place
+
+Reason: the founder wants no dialogs on the Rules tab.
+Decision: the open flow takes the place of its row. Wires join the boxes. Save flow and Cancel stay in view at the top. The delete confirmation stays a dialog.
+Replaces: the rule dialog.
+
+## 2026-12-13: If boxes can test patterns
+
+Reason: the founder wants one flow that gives a category to rent, cook and internet, and a different tag to each.
+Decision: `Step::If` has `patterns` and `when`. A row must match one of the patterns (if there are any) and the params. A deleted pattern leaves the box. A box with no pattern left is replaced by its "no" boxes. The Filter box params are stored as one If box around the flow, so there is no new field.
+
+## 2026-12-13: System flows are disabled or restored, not deleted
+
+Reason: the founder wants user flows first, and system flows that can be turned off and put back.
+Decision: `rules` has the columns `off`, `changed` and `seed`. An edited system flow stays a system flow, so user flows still run before it. Restore reads `seed_patterns.tsv`.
+Rejected: a table of changes (the founder refused a new table).

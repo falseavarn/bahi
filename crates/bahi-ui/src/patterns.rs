@@ -2,11 +2,12 @@
 //! for each.
 //!
 //! A pattern is a label with regexes. It names the merchant of a narration and nothing more.
-//! A rule takes the rows of one or more patterns through a flow of boxes: a box gives a category
-//! and tags, or branches on a condition (amount, debit or credit, narration, date). Rules run in
-//! list order: the first category a row gets stays, and every tag is added. The user's rules run
-//! before the built-in ones. A row the user edited by hand is left alone until "Apply rules to
-//! all rows". Rows that no pattern matches wait on the Patterns tab, under Unclassified.
+//! A rule is a flow of boxes, edited in place on the Rules tab. Its Filter box takes the rows of
+//! one or more patterns, with search params if wanted. An Add box gives a category and tags. An
+//! If box branches on patterns, params or both. Rules run in list order: the first category a row
+//! gets stays, and every tag is added. The user's flows run before the system ones, which can be
+//! disabled, edited and restored. A row the user edited by hand is left alone until "Apply rules
+//! to all rows". Rows that no pattern matches wait on the Patterns tab, under Unclassified.
 
 use crate::{App, data::Data, theme};
 use bahi_core::{
@@ -107,7 +108,14 @@ struct RuleForm {
     new_pattern: bool,
     label: String,
     regex: String,
+    /// Search params of the Filter box.
+    when: String,
+    /// The boxes after the Filter box.
     steps: Vec<Step>,
+    /// Scroll the editor into view on its first frame.
+    reveal: bool,
+    /// One matcher for each pattern an If box names, with the data version they were made from.
+    probes: (u64, HashMap<i64, Option<Probe>>),
     /// Colors picked for tags that do not exist yet ("#RRGGBB").
     colors: HashMap<String, String>,
     matched: Matched,
@@ -118,9 +126,50 @@ impl RuleForm {
     fn new() -> RuleForm {
         RuleForm {
             open: true,
+            reveal: true,
             steps: Step::simple("", "", &[]),
             ..Default::default()
         }
+    }
+
+    /// Open a stored rule. A flow that is one condition over everything shows that condition
+    /// in the Filter box.
+    fn edit(r: Rule) -> RuleForm {
+        let (when, steps) = match &r.steps[..] {
+            [
+                Step::If {
+                    patterns,
+                    when,
+                    yes,
+                    no,
+                },
+            ] if patterns.is_empty() && no.is_empty() => (when.clone(), yes.clone()),
+            _ => (String::new(), r.steps),
+        };
+        RuleForm {
+            open: true,
+            reveal: true,
+            editing: Some(r.id),
+            patterns: r.patterns,
+            when,
+            steps,
+            ..Default::default()
+        }
+    }
+
+    /// The flow to store: the Filter params go in front of the boxes.
+    fn flow(&self) -> Vec<Step> {
+        let mut steps = self.steps.clone();
+        rules::prune(&mut steps);
+        if self.when.trim().is_empty() || steps.is_empty() {
+            return steps;
+        }
+        vec![Step::If {
+            patterns: vec![],
+            when: self.when.clone(),
+            yes: steps,
+            no: vec![],
+        }]
     }
 }
 
@@ -280,7 +329,7 @@ impl State {
     /// A dialog is open, so list keys must not fire.
     fn busy(&self) -> bool {
         self.pat_form.open
-            || self.rule_form.open
+            || (self.rule_form.open && self.tab == Tab::Rules)
             || self.cat_form.open
             || self.tag_form.open
             || self.confirm.is_some()
@@ -338,6 +387,29 @@ impl State {
         f.steps = Step::simple("", &category, &tags);
         self.tab = Tab::Rules;
         self.rule_form = f;
+    }
+
+    /// Open the pattern dialog for rows of the Transactions screen, by row id, with one regex
+    /// guessed for each different narration.
+    pub fn start_pattern(&mut self, data: &Data, ids: &[i64]) {
+        let rows: Vec<&crate::data::Tx> = data.txs.iter().filter(|t| ids.contains(&t.id)).collect();
+        let Some(first) = rows.first() else {
+            return;
+        };
+        let mut regexes: Vec<String> = rows
+            .iter()
+            .map(|t| core::suggest(&t.txn.narration))
+            .collect();
+        regexes.sort();
+        regexes.dedup();
+        self.tab = Tab::Patterns;
+        self.unclassified = false;
+        self.pat_form = PatForm {
+            open: true,
+            label: core::guess_merchant(&first.txn.narration),
+            regexes: regexes.join("\n"),
+            ..Default::default()
+        };
     }
 
     /// Dev only: `BAHI_TAB=1..5` picks the tab (5 is Unclassified), `BAHI_NEWPAT` opens a dialog:
@@ -458,7 +530,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     let ctx = ui.ctx().clone();
     pattern_dialog(app, &ctx);
-    rule_dialog(app, &ctx);
     category_dialog(app, &ctx);
     tag_dialog(app, &ctx);
     confirm_dialog(app, &ctx);
@@ -503,8 +574,8 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
             "Delete",
         ),
         Pending::Rule { .. } => (
-            "Delete this rule?",
-            "Rows it sorted get their category and tags from the other rules. Rows you edited by hand stay as they are.".to_string(),
+            "Delete this flow?",
+            "Rows it sorted get their category and tags from the other flows. Rows you edited by hand stay as they are.".to_string(),
             "Delete",
         ),
         Pending::ApplyAll { edited } => (
@@ -559,6 +630,7 @@ fn category_names(app: &App) -> Vec<String> {
 
 /// Master and detail: the category list on the left, the rules of the chosen category on the right.
 fn categories_view(app: &mut App, ui: &mut egui::Ui) {
+    ui.data_mut(|d| d.insert_temp(editor_open(), false));
     let cats = app.data.categories.clone();
     if cats.is_empty() {
         ui.label(theme::muted("No categories yet."));
@@ -753,11 +825,17 @@ fn category_detail(
     nav.moved = false;
     app.patterns.nav = nav;
     if let Some((del, i)) = key {
-        *act = Some(if del {
-            Act::DeleteRule(list[i].id)
-        } else {
-            Act::EditRule(list[i].clone())
-        });
+        *act = Some(rule_key(&list[i], del));
+    }
+}
+
+/// What E (`del` false) or Delete does on a flow. A system flow is not deleted: Delete turns it
+/// off, or on again.
+fn rule_key(r: &Rule, del: bool) -> Act {
+    match (del, r.builtin) {
+        (false, _) => Act::EditRule(r.clone()),
+        (true, false) => Act::DeleteRule(r.id),
+        (true, true) => Act::ToggleRule(r.id, !r.off),
     }
 }
 
@@ -768,6 +846,9 @@ enum Act {
     EditRule(Rule),
     DeleteRule(i64),
     MoveRule(i64, bool),
+    /// Disable or enable a system flow.
+    ToggleRule(i64, bool),
+    RestoreRule(i64),
     /// A new rule. The category, when given, is filled in.
     NewRule(Option<String>),
     RenameCategory(String),
@@ -802,13 +883,20 @@ fn do_act(app: &mut App, act: Option<Act>) {
             })
         }
         Act::EditRule(r) => {
-            app.patterns.rule_form = RuleForm {
-                open: true,
-                editing: Some(r.id),
-                patterns: r.patterns,
-                steps: r.steps,
-                ..Default::default()
+            app.patterns.tab = Tab::Rules;
+            app.patterns.rule_form = RuleForm::edit(r);
+        }
+        Act::ToggleRule(id, off) => {
+            if let Err(e) = app.store.set_rule_off(id, off) {
+                app.error = Some(e);
             }
+            app.reload();
+        }
+        Act::RestoreRule(id) => {
+            if let Err(e) = app.store.restore_rule(id) {
+                app.error = Some(e);
+            }
+            app.reload();
         }
         Act::DeleteRule(id) => app.patterns.confirm = Some(Pending::Rule { id }),
         Act::MoveRule(id, up) => {
@@ -1149,7 +1237,7 @@ fn combine_bar(app: &mut App, ui: &mut egui::Ui) {
 // ---- Rules ----
 
 const R_NUM: f32 = 48.0;
-const R_ACT: f32 = 190.0;
+const R_ACT: f32 = 220.0;
 
 /// The column rects of a rule row: order number, pattern, filter, category, tags, actions. The
 /// number and category columns are zero wide when `full` is false (the category pane). The text
@@ -1213,20 +1301,48 @@ fn rule_row(
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
     let hot = row_hot(ui, nav, idx, rect, resp.clicked());
+    // While a flow is open, the other rows offer nothing, so no unsaved change is lost.
+    let hot = hot && !ui.data(|d| d.get_temp(editor_open()).unwrap_or(false));
     let [num, pat, filt, cat, tags, actions] = rule_cols(rect, full);
     if full && position > 0 {
         cell(ui, num).label(theme::num(position.to_string(), Some(theme::MUTED)).size(12.0));
     }
     let mut p = cell(ui, pat);
-    p.add(egui::Label::new(RichText::new(data.rule_label(r)).size(14.0)).truncate());
+    let mut name = RichText::new(data.rule_label(r)).size(14.0);
+    if r.off {
+        name = name.color(theme::MUTED);
+    }
     if r.builtin {
-        p.label(theme::muted("built-in").size(11.0));
+        // The mark first, so a long name cuts itself and not the mark.
+        let mark = match (r.off, r.changed) {
+            (true, _) => "system, off",
+            (false, true) => "system, edited",
+            _ => "system",
+        };
+        p.allocate_ui_with_layout(
+            p.available_size(),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(theme::muted(mark).size(11.0));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(name).truncate());
+                });
+            },
+        );
+    } else {
+        p.add(egui::Label::new(name).truncate());
     }
     let gives = rules::gives(&r.steps);
-    let filter = if gives.conditions.is_empty() {
+    let tests: Vec<String> = gives
+        .patterns
+        .iter()
+        .map(|&p| data.pattern_label(p).to_string())
+        .chain(gives.conditions.clone())
+        .collect();
+    let filter = if tests.is_empty() {
         "Always".to_string()
     } else {
-        gives.conditions.join(", ")
+        tests.join(", ")
     };
     cell(ui, filt)
         .add(
@@ -1238,7 +1354,7 @@ fn rule_row(
             )
             .truncate(),
         )
-        .on_hover_text(if gives.conditions.is_empty() {
+        .on_hover_text(if tests.is_empty() {
             "Every row of the pattern"
         } else {
             &filter
@@ -1263,16 +1379,31 @@ fn rule_row(
                 .max_rect(actions)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        if a.add(
-            fastframe_ui::Button::new("Delete")
-                .small()
-                .tint(fastframe_ui::Tint::Danger),
-        )
-        .clicked()
+        let button = |text: &'static str| fastframe_ui::Button::new(text).small();
+        if r.builtin {
+            if a.add(button(if r.off { "Enable" } else { "Disable" }))
+                .clicked()
+            {
+                *act = Some(Act::ToggleRule(r.id, !r.off));
+            }
+            if r.changed
+                && a.add(button("Restore"))
+                    .on_hover_text("Put the flow back as it came with Bahi")
+                    .clicked()
+            {
+                *act = Some(Act::RestoreRule(r.id));
+            }
+            if a.add(button("Edit")).clicked() {
+                *act = Some(Act::EditRule(r.clone()));
+            }
+            return;
+        }
+        if a.add(button("Delete").tint(fastframe_ui::Tint::Danger))
+            .clicked()
         {
             *act = Some(Act::DeleteRule(r.id));
         }
-        if a.add(fastframe_ui::Button::new("Edit").small()).clicked() {
+        if a.add(button("Edit")).clicked() {
             *act = Some(Act::EditRule(r.clone()));
         }
         if position > 0 {
@@ -1292,10 +1423,16 @@ fn rule_row(
     }
 }
 
+fn editor_open() -> egui::Id {
+    egui::Id::unique("rule_editor_open")
+}
+
 fn rules_view(app: &mut App, ui: &mut egui::Ui) {
+    let open = app.patterns.rule_form.open;
+    ui.data_mut(|d| d.insert_temp(editor_open(), open));
     let mut apply_all = false;
     ui.horizontal(|ui| {
-        if ui.add(theme::primary_button("New rule")).clicked() {
+        if ui.add(theme::primary_button("New flow")).clicked() {
             app.patterns.rule_form = RuleForm::new();
         }
         ui.add(
@@ -1312,7 +1449,7 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     theme::hint(
         ui,
         format!(
-            "A row goes through every rule. The first rule with a category sets it, and every rule adds its tags. Your rules run first. Rows you edited by hand are left alone. {KEY_HINT}"
+            "A row goes through every rule. The first rule with a category sets it, and every rule adds its tags. Your rules run first. System rules can be turned off, edited and restored: Delete turns one off or on. Rows you edited by hand are left alone. {KEY_HINT}"
         ),
     );
     ui.add_space(6.0);
@@ -1340,8 +1477,13 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     if app.data.rules.is_empty() {
         ui.add_space(16.0);
         ui.label(RichText::new("No rules yet").size(18.0));
-        ui.label(theme::muted("A rule needs a pattern and gives rows a category or tags. Press New rule, or tick rows on Transactions and choose Make a rule."));
+        ui.label(theme::muted("A flow takes the rows of its patterns and gives them a category or tags. Press New flow, or tick rows on Transactions and choose Make a rule."));
         return;
+    }
+    // A new flow, or one the list does not show now, opens above the list.
+    let editing = app.patterns.rule_form.editing;
+    if app.patterns.rule_form.open && !list.iter().any(|(_, r)| Some(r.id) == editing) {
+        rule_editor(app, ui);
     }
     rule_header(ui, true);
     let mut act = None;
@@ -1349,6 +1491,11 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     let enabled = !ui.ctx().egui_wants_keyboard_input() && !app.patterns.busy();
     let key = nav_keys(ui, &mut nav, list.len(), enabled);
     for (i, (pos, r)) in list.iter().enumerate() {
+        // The open flow takes the place of its row.
+        if app.patterns.rule_form.open && app.patterns.rule_form.editing == Some(r.id) {
+            rule_editor(app, ui);
+            continue;
+        }
         // Moving is off while the list is filtered, because the neighbors are not on screen.
         rule_row(
             ui,
@@ -1364,11 +1511,7 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     nav.moved = false;
     app.patterns.nav = nav;
     if let Some((del, i)) = key {
-        act = Some(if del {
-            Act::DeleteRule(list[i].1.id)
-        } else {
-            Act::EditRule(list[i].1.clone())
-        });
+        act = Some(rule_key(&list[i].1, del));
     }
     if list.is_empty() {
         ui.label(theme::muted("No rule matches the filter."));
@@ -1491,11 +1634,12 @@ fn tags_view(app: &mut App, ui: &mut egui::Ui) {
 
 /// A category dropdown that also takes a new name. Nothing is saved here: the rule makes the
 /// category when it is saved.
-fn category_picker(
+pub(crate) fn category_picker(
     ui: &mut egui::Ui,
     salt: impl egui::AsIdSalt,
     value: &mut Option<String>,
     cats: &[String],
+    placeholder: &str,
     width: f32,
 ) {
     let mut items: Vec<(String, String)> = cats.iter().map(|c| (c.clone(), c.clone())).collect();
@@ -1504,7 +1648,7 @@ fn category_picker(
     }
     ui.add(
         Combobox::new(salt, value)
-            .placeholder("Search categories, or type a new one")
+            .placeholder(placeholder.to_owned())
             .highlight_matches(true)
             .width(width)
             .items(items)
@@ -1525,11 +1669,12 @@ fn category_picker(
 
 /// A multi-select over the existing tags that also takes new names. Nothing is saved here: the
 /// rule makes the tags when it is saved.
-fn tag_picker(
+pub(crate) fn tag_picker(
     ui: &mut egui::Ui,
     salt: impl egui::AsIdSalt,
     tags: &mut Vec<String>,
     data: &Data,
+    placeholder: &str,
     width: f32,
 ) {
     let mut items: Vec<(String, String)> = data
@@ -1545,7 +1690,7 @@ fn tag_picker(
     items.extend(missing.into_iter().map(|t| (t.clone(), t)));
     ui.add(
         Combobox::multiple(salt, tags)
-            .placeholder("Search tags, or type a new one")
+            .placeholder(placeholder.to_owned())
             .highlight_matches(true)
             .width(width)
             .items(items)
@@ -1644,6 +1789,15 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
         hits.sort_by_key(|&i| std::cmp::Reverse(data.txs[i].txn.date));
         f.found = Some((key, hits));
     }
+    // A new pattern named like one that exists adds its regexes to that one.
+    let existing = (!editing)
+        .then(|| {
+            data.patterns
+                .iter()
+                .find(|p| p.label.eq_ignore_ascii_case(f.label.trim()))
+        })
+        .flatten()
+        .map(|p| (p.id, p.label.clone()));
     Dialog::new("pattern_dialog")
         .title(if editing { "Edit pattern" } else { "New pattern" })
         .description("A pattern names a merchant. Rows that match any of its regexes belong to it. To give them a category or tags, make a rule for the pattern.")
@@ -1692,7 +1846,11 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
             let ready = !f.label.trim().is_empty() && !list.is_empty() && bad.is_none();
             ui.add_space(6.0);
             if ui
-                .add_enabled(ready, theme::submit_button(ready, if editing { "Save pattern" } else { "Add pattern" }))
+                .add_enabled(ready, theme::submit_button(ready, &match (&existing, editing) {
+(_, true) => "Save pattern".to_string(),
+(Some((_, label)), false) => format!("Add to {label}"),
+(None, false) => "Add pattern".to_string(),
+}))
                 .clicked()
             {
                 submit = true;
@@ -1701,9 +1859,12 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
     if submit {
         let f = &app.patterns.pat_form;
         let list = f.list();
-        let saved = match f.editing {
-            Some(id) => app.store.update_pattern(id, &f.label, &list),
-            None => app.store.add_pattern(&f.label, &list).map(|_| ()),
+        let saved = match (f.editing, &existing) {
+            (Some(id), _) => app.store.update_pattern(id, &f.label, &list),
+            (None, Some((id, _))) => app
+                .store
+                .atomic(|| list.iter().try_for_each(|r| app.store.add_regex(*id, r))),
+            (None, None) => app.store.add_pattern(&f.label, &list).map(|_| ()),
         };
         match saved {
             Ok(()) => {
@@ -1759,115 +1920,246 @@ fn found_rows(ui: &mut egui::Ui, data: &Data, hits: &[usize], label: &str) {
 struct FlowUi<'a> {
     data: &'a Data,
     cats: &'a [String],
+    /// Every pattern, the ones of the Filter box first.
+    patterns: Vec<(i64, String)>,
+    probes: &'a mut HashMap<i64, Option<Probe>>,
 }
 
-/// A short line from one box to the next.
+impl FlowUi<'_> {
+    /// Does the row match one of these patterns? Any row does when there are none.
+    fn matches(&mut self, patterns: &[i64], t: &bahi_core::Txn) -> bool {
+        patterns.is_empty()
+            || patterns.iter().any(|&id| {
+                let data = self.data;
+                self.probes
+                    .entry(id)
+                    .or_insert_with(|| {
+                        let p = data.patterns.iter().find(|p| p.id == id)?;
+                        Probe::new(&p.regexes, "").ok()
+                    })
+                    .as_ref()
+                    .is_some_and(|p| p.matches(t))
+            })
+    }
+}
+
+const NODE_WIDTH: f32 = 540.0;
+const LABEL_WIDTH: f32 = 70.0;
+
+fn wire_stroke() -> egui::Stroke {
+    egui::Stroke::new(2.0, theme::MUTED.gamma_multiply(0.6))
+}
+
+/// A short wire from one box to the next.
 fn link(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 10.0), egui::Sense::hover());
-    ui.painter().vline(
-        rect.left() + 20.0,
-        rect.y_range(),
-        egui::Stroke::new(2.0, theme::ACTIVE),
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 12.0), egui::Sense::hover());
+    ui.painter()
+        .vline(rect.left() + 18.0, rect.y_range(), wire_stroke());
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 18.0, rect.bottom() - 1.0),
+        3.0,
+        theme::MUTED,
     );
 }
 
-fn box_frame() -> egui::Frame {
+/// A node of the flow: a header with its name and row count, then its fields. Returns its place.
+fn node(
+    ui: &mut egui::Ui,
+    name: &str,
+    rows: usize,
+    header: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
     egui::Frame::new()
         .fill(theme::SUNK)
         .stroke(egui::Stroke::new(1.0, theme::ACTIVE))
         .corner_radius(8.0)
         .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(NODE_WIDTH));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).strong());
+                ui.label(
+                    theme::muted(format!("{rows} {}", if rows == 1 { "row" } else { "rows" }))
+                        .size(12.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), header);
+            });
+            body(ui);
+        })
+        .response
+        .rect
 }
 
-fn count(n: usize) -> RichText {
-    theme::muted(format!("{n} {}", if n == 1 { "row" } else { "rows" })).size(12.0)
+fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [LABEL_WIDTH, 20.0],
+            egui::Label::new(theme::muted(label).size(13.0)),
+        );
+        add(ui);
+    });
+}
+
+/// The search params of a Filter or If node, with a list to add one.
+fn params(ui: &mut egui::Ui, when: &mut String) {
+    field(ui, "Params", |ui| {
+        let width = (ui.available_width() - 80.0).max(120.0);
+        theme::mono_input(ui, when, "-amt:>500 -type:debit", width);
+        ui.menu_button("Add", |ui| {
+            for (name, hint) in RULE_PARAMS {
+                if ui.button(format!("-{name}:  {hint}")).clicked() {
+                    if !when.is_empty() && !when.ends_with(' ') {
+                        when.push(' ');
+                    }
+                    when.push_str(&format!("-{name}:"));
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
+fn pattern_field(
+    ui: &mut egui::Ui,
+    salt: &str,
+    value: &mut Vec<i64>,
+    placeholder: &str,
+    items: &[(i64, String)],
+) {
+    field(ui, "Patterns", |ui| {
+        ui.add(
+            Combobox::multiple(salt, value)
+                .placeholder(placeholder.to_owned())
+                .highlight_matches(true)
+                .empty_text("No pattern matches")
+                .width((ui.available_width() - 4.0).max(120.0))
+                .items(items.to_vec()),
+        );
+    });
 }
 
 fn remove_button(ui: &mut egui::Ui) -> bool {
     ui.add(fastframe_ui::Button::new("Remove").small())
-        .on_hover_text("Remove this box")
+        .on_hover_text("Remove this node")
         .clicked()
 }
 
-/// The boxes of one flow, top to bottom, with the buttons that add one. `rows` are the rows
-/// that reach the flow.
-fn flow(ui: &mut egui::Ui, x: &FlowUi, steps: &mut Vec<Step>, rows: &[&bahi_core::Txn]) {
+/// The nodes of one flow, top to bottom, with the buttons that add one. `rows` are the rows that
+/// reach the flow. `linked` draws a wire above the first node.
+fn flow(
+    ui: &mut egui::Ui,
+    x: &mut FlowUi,
+    steps: &mut Vec<Step>,
+    rows: &[&bahi_core::Txn],
+    linked: bool,
+) {
     let mut remove = None;
     let mut wrap = None;
     for (i, step) in steps.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
-            if i > 0 {
+            if linked || i > 0 {
                 link(ui);
             }
             match step {
                 Step::Add { category, tags } => {
-                    box_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Add").strong());
-                            ui.label(count(rows.len()));
+                    node(
+                        ui,
+                        "Add",
+                        rows.len(),
+                        |ui| {
+                            if remove_button(ui) {
+                                remove = Some(i);
+                            }
                             if ui
                                 .add(fastframe_ui::Button::new("Only if").small())
-                                .on_hover_text("Put a condition in front of this box")
+                                .on_hover_text("Put an If node in front of this one")
                                 .clicked()
                             {
                                 wrap = Some(i);
                             }
-                            if remove_button(ui) {
-                                remove = Some(i);
-                            }
-                        });
-                        let width = (ui.available_width() - 80.0).min(380.0);
-                        ui.horizontal(|ui| {
-                            ui.add_sized([70.0, 20.0], egui::Label::new(theme::muted("Category")));
-                            let mut value = (!category.is_empty()).then(|| category.clone());
-                            category_picker(ui, "box_cat", &mut value, x.cats, width);
-                            *category = value.unwrap_or_default();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_sized([70.0, 20.0], egui::Label::new(theme::muted("Tags")));
-                            tag_picker(ui, "box_tags", tags, x.data, width);
-                        });
-                    });
+                        },
+                        |ui| {
+                            field(ui, "Category", |ui| {
+                                let mut value = (!category.is_empty()).then(|| category.clone());
+                                let width = (ui.available_width() - 4.0).max(120.0);
+                                let hint = "Search categories, or type a new one";
+                                category_picker(ui, "box_cat", &mut value, x.cats, hint, width);
+                                *category = value.unwrap_or_default();
+                            });
+                            field(ui, "Tags", |ui| {
+                                let width = (ui.available_width() - 4.0).max(120.0);
+                                let hint = "Search tags, or type a new one";
+                                tag_picker(ui, "box_tags", tags, x.data, hint, width);
+                            });
+                        },
+                    );
                 }
-                Step::If { when, yes, no } => {
-                    let filter = RuleFilter::parse(when);
+                Step::If {
+                    patterns,
+                    when,
+                    yes,
+                    no,
+                } => {
                     let mut split: (Vec<&bahi_core::Txn>, Vec<&bahi_core::Txn>) =
                         Default::default();
-                    if let Ok(f) = &filter
-                        && !when.trim().is_empty()
+                    let tests = !patterns.is_empty() || !when.trim().is_empty();
+                    if let Ok(f) = RuleFilter::parse(when)
+                        && tests
                     {
-                        split = rows.iter().copied().partition(|t| f.matches(t));
+                        split = rows
+                            .iter()
+                            .copied()
+                            .partition(|t| f.matches(t) && x.matches(patterns, t));
                     }
-                    box_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("If").strong());
-                            let width = (ui.available_width() - 150.0).min(330.0);
-                            theme::mono_input(ui, when, "-amt:>500 -type:debit", width);
-                            ui.menu_button("Filters", |ui| {
-                                for (name, hint) in RULE_PARAMS {
-                                    if ui.button(format!("-{name}:  {hint}")).clicked() {
-                                        if !when.is_empty() && !when.ends_with(' ') {
-                                            when.push(' ');
-                                        }
-                                        when.push_str(&format!("-{name}:"));
-                                        ui.close();
-                                    }
-                                }
-                            });
+                    let items = x.patterns.clone();
+                    let top = node(
+                        ui,
+                        "If",
+                        rows.len(),
+                        |ui| {
                             if remove_button(ui) {
                                 remove = Some(i);
                             }
-                        });
-                    });
-                    for (name, id, list, rows) in
-                        [("Yes", "yes", yes, &split.0), ("No", "no", no, &split.1)]
-                    {
-                        ui.indent(id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).strong().size(13.0));
-                                ui.label(count(rows.len()));
+                        },
+                        |ui| {
+                            pattern_field(ui, "if_patterns", patterns, "Any pattern", &items);
+                            params(ui, when);
+                        },
+                    );
+                    for (name, list, rows) in [("Yes", yes, &split.0), ("No", no, &split.1)] {
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(32.0);
+                            ui.vertical(|ui| {
+                                ui.push_id(name, |ui| {
+                                    ui.add_space(8.0);
+                                    let port = egui::Frame::new()
+                                        .fill(theme::RAISED)
+                                        .stroke(egui::Stroke::new(1.0, theme::ACTIVE))
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{name}  {}", rows.len()))
+                                                    .size(12.0),
+                                            );
+                                        })
+                                        .response
+                                        .rect;
+                                    // From under the If node down and across to this branch.
+                                    let x0 = top.left() + 14.0;
+                                    let y = port.center().y;
+                                    let painter = ui.painter();
+                                    painter.vline(x0, top.bottom()..=y, wire_stroke());
+                                    painter.hline(x0..=port.left(), y, wire_stroke());
+                                    painter.circle_filled(
+                                        egui::pos2(x0, top.bottom()),
+                                        3.0,
+                                        theme::MUTED,
+                                    );
+                                    flow(ui, x, list, rows, true);
+                                });
                             });
-                            flow(ui, x, list, rows);
                         });
                     }
                 }
@@ -1882,27 +2174,29 @@ fn flow(ui: &mut egui::Ui, x: &FlowUi, steps: &mut Vec<Step>, rows: &[&bahi_core
         steps.insert(
             i,
             Step::If {
+                patterns: vec![],
                 when: String::new(),
                 yes: vec![inner],
                 no: vec![],
             },
         );
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui
-            .add(fastframe_ui::Button::new("+ Add box").small())
-            .on_hover_text("Give a category or tags")
+            .add(fastframe_ui::Button::new("+ Add").small())
+            .on_hover_text("A node that gives a category or tags")
             .clicked()
         {
             steps.extend(Step::simple("", "", &[]));
         }
         if ui
-            .add(fastframe_ui::Button::new("+ If box").small())
-            .on_hover_text("Branch on a condition")
+            .add(fastframe_ui::Button::new("+ If").small())
+            .on_hover_text("A node that branches on patterns or params")
             .clicked()
         {
             steps.push(Step::If {
+                patterns: vec![],
                 when: String::new(),
                 yes: Step::simple("", "", &[]),
                 no: vec![],
@@ -1911,13 +2205,18 @@ fn flow(ui: &mut egui::Ui, x: &FlowUi, steps: &mut Vec<Step>, rows: &[&bahi_core
     });
 }
 
-/// Why the flow cannot be saved: a condition that is missing or cannot be read.
+/// Why the nodes cannot be saved: an If node with nothing to test, or params that cannot be read.
 fn flow_problem(steps: &[Step]) -> Option<String> {
     steps.iter().find_map(|s| match s {
         Step::Add { .. } => None,
-        Step::If { when, yes, no } => {
-            if when.trim().is_empty() {
-                Some("Write the condition of each If box.".to_string())
+        Step::If {
+            patterns,
+            when,
+            yes,
+            no,
+        } => {
+            if patterns.is_empty() && when.trim().is_empty() {
+                Some("Give each If node a pattern or a param.".to_string())
             } else {
                 RuleFilter::parse(when)
                     .err()
@@ -1928,10 +2227,8 @@ fn flow_problem(steps: &[Step]) -> Option<String> {
     })
 }
 
-fn rule_dialog(app: &mut App, ctx: &egui::Context) {
-    if !app.patterns.rule_form.open {
-        return;
-    }
+/// The open flow, drawn in place in the Rules list.
+fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
     let cats = category_names(app);
     let mut patterns: Vec<(i64, String)> = app
         .data
@@ -1940,94 +2237,141 @@ fn rule_dialog(app: &mut App, ctx: &egui::Context) {
         .map(|p| (p.id, p.label.clone()))
         .collect();
     patterns.sort_by_key(|p| p.1.to_lowercase());
-    // The rows of the patterns: found again only when they change.
-    {
-        let f = &mut app.patterns.rule_form;
-        let data = &app.data;
-        let key = format!(
-            "{:?}|{}|{}|{}",
-            f.patterns, f.new_pattern, f.regex, data.version
-        );
-        if f.matched.as_ref().is_none_or(|(k, _)| *k != key) {
-            let mut regexes: Vec<String> = data
-                .patterns
-                .iter()
-                .filter(|p| f.patterns.contains(&p.id))
-                .flat_map(|p| p.regexes.clone())
-                .collect();
-            if f.new_pattern && !f.regex.trim().is_empty() {
-                regexes.push(f.regex.clone());
-            }
-            let hits = match Probe::new(&regexes, "") {
-                Ok(p) if !regexes.is_empty() => (0..data.txs.len())
-                    .filter(|&i| p.matches(&data.txs[i].txn))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            f.matched = Some((key, hits));
-        }
-    }
-    let mut open = true;
-    let mut submit = false;
-    let f = &mut app.patterns.rule_form;
     let data = &app.data;
-    let editing = f.editing.is_some();
-    // The flow scrolls, so the rest of the dialog stays in the window.
-    let flow_height = (ctx.content_rect().height() - 305.0).max(160.0);
-    Dialog::new("rule_dialog")
-        .title(if editing { "Edit rule" } else { "New rule" })
-        .description("Rows of the patterns go down the boxes. A box can give only tags. Rows you edited by hand are left alone.")
-        .width(640.0)
-        .centered()
-        .show(ctx, &mut open, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([70.0, 20.0], egui::Label::new(theme::muted("Patterns")));
-                ui.add(
-                    Combobox::multiple("rule_pattern", &mut f.patterns)
-                        .placeholder("Search patterns, pick one or more")
-                        .highlight_matches(true)
-                        .empty_text("No pattern matches")
-                        .width(400.0)
-                        .items(patterns.clone()),
-                );
-                if !f.new_pattern && ui.add(fastframe_ui::Button::new("New pattern").small()).clicked() {
-                    f.new_pattern = true;
-                }
-            });
-            if f.new_pattern {
-                ui.horizontal(|ui| {
-                    ui.add_space(78.0);
-                    ui.add(fastframe_ui::Input::new(&mut f.label).placeholder("New pattern label").width(180.0));
-                    theme::mono_input(ui, &mut f.regex, "REGEX", 210.0);
-                    if ui.add(fastframe_ui::Button::new("Remove").small()).on_hover_text("Do not make a new pattern").clicked() {
-                        f.new_pattern = false;
-                    }
-                });
-            }
+    let f = &mut app.patterns.rule_form;
+    // The rows of the patterns: found again only when they change.
+    let key = format!(
+        "{:?}|{}|{}|{}",
+        f.patterns, f.new_pattern, f.regex, data.version
+    );
+    if f.matched.as_ref().is_none_or(|(k, _)| *k != key) {
+        let mut regexes: Vec<String> = data
+            .patterns
+            .iter()
+            .filter(|p| f.patterns.contains(&p.id))
+            .flat_map(|p| p.regexes.clone())
+            .collect();
+        if f.new_pattern && !f.regex.trim().is_empty() {
+            regexes.push(f.regex.clone());
+        }
+        let hits = match Probe::new(&regexes, "") {
+            Ok(p) if !regexes.is_empty() => (0..data.txs.len())
+                .filter(|&i| p.matches(&data.txs[i].txn))
+                .collect(),
+            _ => Vec::new(),
+        };
+        f.matched = Some((key, hits));
+    }
+    if f.probes.0 != data.version {
+        f.probes = (data.version, HashMap::new());
+    }
+    let mut submit = false;
+    let mut cancel = false;
+    let title = if f.editing.is_some() {
+        "Edit flow"
+    } else {
+        "New flow"
+    };
+    let top = ui.cursor().min;
+    egui::Frame::new()
+        .fill(theme::RAISED.gamma_multiply(0.5))
+        .stroke(egui::Stroke::new(1.0, theme::ACTIVE))
+        .corner_radius(10.0)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The header is drawn last, at a place that stays in view while the flow scrolls.
+            let (head, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let hits: Vec<&crate::data::Tx> = f
                 .matched
                 .as_ref()
                 .map(|(_, h)| h.iter().filter_map(|&i| data.txs.get(i)).collect())
                 .unwrap_or_default();
-            let rows: Vec<&bahi_core::Txn> = hits.iter().map(|t| &t.txn).collect();
-            link(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("rule_flow")
-                // Shown all the time, so a branch below the fold is not missed.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height(flow_height)
-                .min_scrolled_height(flow_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    flow(ui, &FlowUi { data, cats: &cats }, &mut f.steps, &rows);
-                    new_tag_colors(ui, &f.steps, &mut f.colors, data);
-                });
-            ui.add_space(4.0);
-            let regex_err = (f.new_pattern && !f.regex.is_empty()).then(|| core::validate(&f.regex)).and_then(Result::err);
-            let label_taken = f.new_pattern && data.patterns.iter().any(|p| p.label.eq_ignore_ascii_case(f.label.trim()));
+            let mut rows: Vec<&bahi_core::Txn> = hits.iter().map(|t| &t.txn).collect();
+            let params_err = match RuleFilter::parse(&f.when) {
+                Ok(filter) => {
+                    if !f.when.trim().is_empty() {
+                        rows.retain(|t| filter.matches(t));
+                    }
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            let pass = rows.len();
+            let mut add_new = false;
+            let offer_new = !f.new_pattern;
+            node(
+                ui,
+                "Filter",
+                pass,
+                |ui| {
+                    add_new = offer_new
+                        && ui
+                            .add(fastframe_ui::Button::new("New pattern").small())
+                            .clicked();
+                },
+                |ui| {
+                    pattern_field(
+                        ui,
+                        "rule_pattern",
+                        &mut f.patterns,
+                        "Pick one or more",
+                        &patterns,
+                    );
+                    if f.new_pattern {
+                        field(ui, "New", |ui| {
+                            ui.add(
+                                fastframe_ui::Input::new(&mut f.label)
+                                    .placeholder("New pattern label")
+                                    .width(170.0),
+                            );
+                            theme::mono_input(ui, &mut f.regex, "REGEX", 170.0);
+                            if ui
+                                .add(fastframe_ui::Button::new("Drop").small())
+                                .on_hover_text("Do not make a new pattern")
+                                .clicked()
+                            {
+                                f.new_pattern = false;
+                            }
+                        });
+                    }
+                    params(ui, &mut f.when);
+                },
+            );
+            if add_new {
+                f.new_pattern = true;
+            }
+            // The patterns of this flow are the likely ones to branch on, so they come first.
+            let mut branch_on = patterns.clone();
+            branch_on.sort_by_key(|p| !f.patterns.contains(&p.0));
+            let mut x = FlowUi {
+                data,
+                cats: &cats,
+                patterns: branch_on,
+                probes: &mut f.probes.1,
+            };
+            flow(ui, &mut x, &mut f.steps, &rows, true);
+            new_tag_colors(ui, &f.steps, &mut f.colors, data);
+            let regex_err = (f.new_pattern && !f.regex.is_empty())
+                .then(|| core::validate(&f.regex))
+                .and_then(Result::err);
+            let label_taken = f.new_pattern
+                && data
+                    .patterns
+                    .iter()
+                    .any(|p| p.label.eq_ignore_ascii_case(f.label.trim()));
             let problem = regex_err
                 .map(|e| format!("Not a valid regex: {}", e.lines().last().unwrap_or("")))
-                .or_else(|| label_taken.then(|| format!("The pattern \"{}\" exists already. Pick it from the list.", f.label.trim())))
+                .or_else(|| {
+                    label_taken.then(|| {
+                        format!(
+                            "The pattern \"{}\" exists already. Pick it from the list.",
+                            f.label.trim()
+                        )
+                    })
+                })
+                .or(params_err)
                 .or_else(|| flow_problem(&f.steps));
             // A new pattern that was started must be complete.
             let has_pattern = if f.new_pattern {
@@ -2035,30 +2379,55 @@ fn rule_dialog(app: &mut App, ctx: &egui::Context) {
             } else {
                 !f.patterns.is_empty()
             };
-            let mut kept = f.steps.clone();
-            rules::prune(&mut kept);
-            if let Some(p) = &problem {
-                ui.label(RichText::new(p).color(theme::WARN));
-            } else if !has_pattern {
-                ui.label(theme::muted("Pick a pattern to see the rows it matches."));
-            } else {
-                let edited = hits.iter().filter(|t| t.edited).count();
-                let mut t = format!("Matches {} {} now.", hits.len(), if hits.len() == 1 { "row" } else { "rows" });
-                if edited > 0 {
-                    t.push_str(&format!(" {edited} edited by hand stay as they are."));
-                }
-                ui.label(theme::muted(t));
-            }
-            let ready = has_pattern && !kept.is_empty() && problem.is_none();
-            ui.add_space(4.0);
+            let ready = has_pattern && !f.flow().is_empty() && problem.is_none();
+            let top = head
+                .top()
+                .max(ui.clip_rect().top())
+                .min(ui.min_rect().bottom() - head.height());
+            let bar = egui::Rect::from_min_size(egui::pos2(head.left(), top), head.size());
+            ui.painter()
+                .rect_filled(bar.expand2(egui::vec2(4.0, 2.0)), 6.0, theme::SUNK);
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            ui.label(RichText::new(title).size(16.0).strong());
             if ui
-                .add_enabled(ready, theme::submit_button(ready, if editing { "Save rule" } else { "Add rule" }))
+                .add_enabled(ready, theme::submit_button(ready, "Save flow"))
                 .on_disabled_hover_text("Pick a pattern, and give a category or at least one tag")
                 .clicked()
             {
                 submit = true;
             }
+            cancel = ui.add(fastframe_ui::Button::new("Cancel")).clicked();
+            if let Some(p) = &problem {
+                ui.add(egui::Label::new(RichText::new(p).color(theme::WARN)).truncate())
+                    .on_hover_text(p);
+            } else if !has_pattern {
+                ui.add(
+                    egui::Label::new(theme::muted("Pick a pattern to see the rows it matches."))
+                        .truncate(),
+                );
+            } else {
+                let edited = hits.iter().filter(|t| t.edited).count();
+                let mut t = format!(
+                    "{pass} {} go into the flow.",
+                    if pass == 1 { "row" } else { "rows" }
+                );
+                if edited > 0 {
+                    t.push_str(&format!(" {edited} edited by hand stay as they are."));
+                }
+                ui.add(egui::Label::new(theme::muted(t)).truncate());
+            }
         });
+    if f.reveal {
+        f.reveal = false;
+        ui.scroll_to_rect(
+            egui::Rect::from_min_size(top, egui::vec2(10.0, ui.clip_rect().height())),
+            Some(egui::Align::TOP),
+        );
+    }
     if submit {
         let f = &app.patterns.rule_form;
         let store = &app.store;
@@ -2068,13 +2437,14 @@ fn rule_dialog(app: &mut App, ctx: &egui::Context) {
             if f.new_pattern {
                 patterns.push(store.add_pattern(&f.label, std::slice::from_ref(&f.regex))?);
             }
+            let steps = f.flow();
             match f.editing {
-                Some(id) => store.update_rule(id, &patterns, &f.steps)?,
+                Some(id) => store.update_rule(id, &patterns, &steps)?,
                 None => {
-                    store.add_rule(&patterns, &f.steps)?;
+                    store.add_rule(&patterns, &steps)?;
                 }
             }
-            save_colors(store, &rules::gives(&f.steps).tags, &f.colors)
+            save_colors(store, &rules::gives(&steps).tags, &f.colors)
         });
         match saved {
             Ok(()) => {
@@ -2083,8 +2453,8 @@ fn rule_dialog(app: &mut App, ctx: &egui::Context) {
             }
             Err(e) => app.error = Some(e),
         }
-    } else if !open {
-        app.patterns.rule_form.open = false;
+    } else if cancel {
+        app.patterns.rule_form = RuleForm::default();
     }
 }
 

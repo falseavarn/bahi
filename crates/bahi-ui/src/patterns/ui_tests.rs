@@ -27,7 +27,12 @@ fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
 impl Win {
     /// The smallest window the app allows, with three made-up debits no pattern matches.
     fn new() -> Win {
-        let mut store = Store::in_memory().unwrap();
+        Win::on(":memory:")
+    }
+
+    /// `path` must be a file when the test saves through the worker thread.
+    fn on(path: &str) -> Win {
+        let mut store = Store::open(path).unwrap();
         let txns = (1..=3)
             .map(|d| Txn {
                 date: chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap(),
@@ -46,7 +51,7 @@ impl Win {
         };
         store.import(Bank::Axis, &st, "made-up").unwrap();
         let data = Data::load(&store).unwrap();
-        let app = App::new(":memory:".into(), store, data);
+        let app = App::new(path.into(), store, data);
         let ctx = egui::Context::default();
         theme::fonts(&ctx);
         theme::look(&ctx);
@@ -98,6 +103,10 @@ impl Win {
     fn click(&mut self, text: &str) {
         self.settle();
         let pos = self.find(text);
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -148,7 +157,9 @@ fn a_rule_made_from_ticked_rows_is_saved() {
     w.click("Make a rule from these");
     assert!(w.app.screen == Screen::Patterns && w.app.patterns.rule_form.open);
     assert!(w.app.patterns.rule_form.new_pattern);
-    w.click("Add rule");
+    // The editor is part of the page. A tall window shows its last button.
+    w.size.y = 900.0;
+    w.click("Save flow");
     assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
     let mine = w.my_rules();
     assert_eq!(mine.len(), 1);
@@ -178,6 +189,22 @@ fn the_keyboard_edits_and_deletes_rows_of_each_list() {
     assert_eq!(w.app.patterns.rule_form.editing, Some(first));
     w.app.patterns.rule_form = Default::default();
     w.settle();
+    // Delete turns a system flow off, and on again. It is not deleted.
+    w.key(Key::Delete);
+    assert!(w.app.data.rules[0].off && w.app.patterns.confirm.is_none());
+    w.key(Key::Delete);
+    assert!(!w.app.data.rules[0].off);
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Cafe Blue", &["CAFEBLUE".into()])
+        .unwrap();
+    w.app
+        .store
+        .add_rule(&[cafe], &Step::simple("", "Mine", &[]))
+        .unwrap();
+    w.app.reload();
+    w.settle();
     w.key(Key::Delete);
     assert!(matches!(w.app.patterns.confirm, Some(Pending::Rule { .. })));
     w.app.patterns.confirm = None;
@@ -195,7 +222,6 @@ fn every_dialog_fits_the_smallest_window() {
     w.app.screen = Screen::Patterns;
     for (tab, open, buttons) in [
         (Tab::Patterns, "New pattern", &["Add pattern"][..]),
-        (Tab::Rules, "New rule", &["Add rule"][..]),
         (Tab::Tags, "New tag", &["Add tag"][..]),
         (Tab::Categories, "New category", &["Add category"][..]),
     ] {
@@ -216,20 +242,25 @@ fn every_dialog_fits_the_smallest_window() {
 #[test]
 fn a_dropdown_list_stays_above_its_dialog() {
     let mut w = Win::new();
-    w.app.store.add_category("Treats").unwrap();
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Cafe Blue", &["CAFEBLUE".into()])
+        .unwrap();
+    w.app
+        .store
+        .add_rule(&[cafe], &Step::simple("", "Treats", &[]))
+        .unwrap();
     w.app.reload();
     w.app.screen = Screen::Patterns;
-    w.app.patterns.tab = Tab::Rules;
-    w.click("New rule");
-    w.click("Search categories, or type a new one");
+    w.app.patterns.tab = Tab::Tags;
+    w.click("New tag");
+    w.click("Search rules (optional, for auto-tagging)");
     w.frame(vec![Event::Text("Trea".into())]);
     // The second press lands on the dialog again while the list is open.
     w.click("Trea");
-    w.click("Treats");
-    assert_eq!(
-        gives(&w.app.patterns.rule_form.steps).categories,
-        ["Treats"]
-    );
+    w.click("Cafe Blue \u{2192} Treats");
+    assert_eq!(w.app.patterns.tag_form.rules.len(), 1);
 }
 
 #[test]
@@ -253,7 +284,8 @@ fn a_typed_category_and_tag_are_made_only_with_the_rule() {
     let mut w = Win::new();
     w.app.screen = Screen::Patterns;
     w.app.patterns.tab = Tab::Rules;
-    w.click("New rule");
+    w.size.y = 900.0;
+    w.click("New flow");
     w.click("Search categories, or type a new one");
     w.frame(vec![Event::Text("Gifts".into())]);
     w.click("Create \"Gifts\"");
@@ -286,7 +318,7 @@ fn a_typed_category_and_tag_are_made_only_with_the_rule() {
     let swiggy = w.app.store.find_pattern("Swiggy").unwrap().unwrap();
     w.app.reload();
     w.app.patterns.rule_form.patterns = vec![cafe, swiggy];
-    w.click("Add rule");
+    w.click("Save flow");
     assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
     assert_eq!(made(&w), (true, true));
     assert_eq!(w.my_rules()[0].patterns, [cafe, swiggy]);
@@ -338,10 +370,10 @@ fn two_ticked_patterns_are_combined() {
 fn a_flow_with_a_branch_is_built_and_saved() {
     let mut w = Win::new();
     // Tall enough to show both branches.
-    w.size.y = 900.0;
+    w.size.y = 1000.0;
     w.app.screen = Screen::Patterns;
     w.app.patterns.tab = Tab::Rules;
-    w.click("New rule");
+    w.click("New flow");
     let cafe = w
         .app
         .store
@@ -350,33 +382,141 @@ fn a_flow_with_a_branch_is_built_and_saved() {
     w.app.reload();
     w.app.patterns.rule_form.patterns = vec![cafe];
     w.click("Only if");
-    w.find("Write the condition of each If box.");
-    // The Filters list opens above the dialog and writes into the condition.
-    w.click("Filters");
+    w.find("Give each If node a pattern or a param.");
+    // The params list opens and writes into the If node, the second "Add" on the page.
+    let ifs = w
+        .texts
+        .iter()
+        .filter(|(t, _)| t == "Add")
+        .map(|(_, r)| r.center())
+        .nth(1)
+        .expect("the params list of the If node");
+    w.click_at(ifs);
     let amt = w
         .texts
         .iter()
         .find(|(t, _)| t.starts_with("-amt:  "))
         .map(|(t, _)| t.clone())
-        .expect("the filter list");
+        .expect("the param list");
     w.click(&amt);
     w.click("-amt:");
     w.key(Key::End);
     w.frame(vec![Event::Text(">100".into())]);
     w.settle();
     // All three made-up debits are over the amount.
-    w.find("Matches 3 rows now.");
-    w.find("3 rows");
-    w.find("0 rows");
+    w.find("3 rows go into the flow.");
+    w.find("Yes  3");
+    w.find("No  0");
     w.click("Search tags, or type a new one");
     w.frame(vec![Event::Text("big".into())]);
     w.click("Create \"big\"");
     w.key(Key::Escape);
-    w.click("Add rule");
+    w.click("Save flow");
     assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
     assert_eq!(
         w.my_rules()[0].steps,
         Step::simple("-amt:>100", "", &["big".into()])
     );
     assert!(w.app.data.txs.iter().all(|t| t.tags == ["big"]));
+}
+
+#[test]
+fn one_flow_gives_a_category_to_all_and_a_tag_to_each_pattern() {
+    let mut w = Win::new();
+    w.size.y = 1000.0;
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    let ids: Vec<i64> = [("Rent", "CAFE"), ("Cook", "COOK"), ("Internet", "NET")]
+        .iter()
+        .map(|(l, r)| w.app.store.add_pattern(l, &[r.to_string()]).unwrap())
+        .collect();
+    w.app.reload();
+    w.click("New flow");
+    w.app.patterns.rule_form.patterns = ids.clone();
+    w.app.patterns.rule_form.steps = Step::simple("", "Rent + Amenities", &[]);
+    for (id, tag) in ids.iter().zip(["rent", "cook", "internet"]) {
+        w.app.patterns.rule_form.steps.push(Step::If {
+            patterns: vec![*id],
+            when: String::new(),
+            yes: Step::simple("", "", &[tag.to_string()]),
+            no: vec![],
+        });
+    }
+    w.settle();
+    w.app.patterns.rule_form.reveal = true;
+    w.settle();
+    // Only the Rent pattern matches the made-up rows.
+    w.find("Yes  3");
+    w.app.patterns.rule_form.steps.truncate(2);
+    w.settle();
+    w.click("Save flow");
+    assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
+    assert!(
+        w.app
+            .data
+            .txs
+            .iter()
+            .all(|t| { t.category.as_deref() == Some("Rent + Amenities") && t.tags == ["rent"] })
+    );
+}
+
+#[test]
+fn a_system_flow_is_edited_restored_and_disabled() {
+    let mut w = Win::new();
+    w.size.y = 900.0;
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    w.settle();
+    let first = w.app.data.rules[0].clone();
+    w.app
+        .store
+        .update_rule(first.id, &first.patterns, &Step::simple("", "Mine", &[]))
+        .unwrap();
+    w.app.reload();
+    w.key(Key::ArrowDown);
+    w.click("Restore");
+    assert_eq!(w.app.data.rules[0], first);
+    w.key(Key::ArrowUp);
+    w.click("Disable");
+    assert!(w.app.data.rules[0].off);
+    w.find("system, off");
+}
+
+#[test]
+fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
+    let db = std::env::temp_dir().join(format!("bahi-ui-test-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let mut w = Win::on(db.to_str().unwrap());
+    let ids: Vec<i64> = w.app.data.txs.iter().map(|t| t.id).collect();
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.tick_for_test(&ids);
+    w.click("Leave as it is");
+    w.frame(vec![Event::Text("Gifts".into())]);
+    w.click("Create \"Gifts\"");
+    w.find("Gifts (new)");
+    let has = |w: &Win| {
+        w.app
+            .store
+            .categories()
+            .unwrap()
+            .iter()
+            .any(|c| c.0 == "Gifts")
+    };
+    assert!(!has(&w));
+    w.click("Apply to 3 rows");
+    for _ in 0..50 {
+        if !w.app.saving {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.frame(vec![]);
+    }
+    assert!(has(&w), "{:?}", w.app.error);
+
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.tick_for_test(&ids);
+    w.click("Make a pattern");
+    assert!(w.app.screen == Screen::Patterns && w.app.patterns.pat_form.open);
+    w.find("Matches 3 rows.");
+    let _ = std::fs::remove_file(&db);
 }

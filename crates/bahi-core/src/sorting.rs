@@ -104,13 +104,19 @@ fn clean_steps(steps: &[Step]) -> Res<Vec<Step>> {
                     category: category.trim().to_string(),
                     tags: clean_tags(tags)?,
                 },
-                Step::If { when, yes, no } => {
+                Step::If {
+                    patterns,
+                    when,
+                    yes,
+                    no,
+                } => {
                     let when = when.trim().to_string();
-                    if when.is_empty() {
-                        return Err("A condition box needs a condition.".into());
+                    if when.is_empty() && patterns.is_empty() {
+                        return Err("An If box needs a pattern or a condition.".into());
                     }
                     crate::filter::RuleFilter::parse(&when)?;
                     Step::If {
+                        patterns: patterns.clone(),
                         when,
                         yes: clean_steps(yes)?,
                         no: clean_steps(no)?,
@@ -279,17 +285,22 @@ impl Store {
             let before = count()?;
             // The id leaves every list, because SQLite can give it to a new pattern. A rule
             // with no pattern left goes too.
-            for r in self.rules().map_err(db)? {
+            for mut r in self.rules().map_err(db)? {
                 let rest: Vec<i64> = r.patterns.iter().copied().filter(|p| *p != id).collect();
-                if rest.len() == r.patterns.len() {
-                    continue;
-                }
-                if rest.is_empty() {
+                let mut steps = rules::map_patterns(&r.steps, &|p| (*p != id).then_some(*p));
+                rules::prune(&mut steps);
+                if rest.is_empty() || steps.is_empty() {
                     self.0
                         .execute("DELETE FROM rules WHERE id = ?1", [r.id])
                         .map_err(db)?;
-                } else {
+                    continue;
+                }
+                if rest != r.patterns {
                     self.write_rule_patterns(r.id, &rest)?;
+                }
+                if steps != r.steps {
+                    r.steps = steps;
+                    self.write_rule_steps(r.id, &r.steps)?;
                 }
             }
             self.0
@@ -324,8 +335,14 @@ impl Store {
         let regexes: Vec<String> = parts.iter().flat_map(|p| p.regexes.clone()).collect();
         self.atomic(|| {
             let mut seen: Vec<Rule> = Vec::new();
+            let to_keep = |p: &i64| Some(if ids.contains(p) { keep } else { *p });
             for r in self.rules().map_err(db)? {
-                if !r.patterns.iter().any(|p| ids.contains(p)) {
+                let takes = r.patterns.iter().any(|p| ids.contains(p));
+                let steps = rules::map_patterns(&r.steps, &to_keep);
+                if !takes {
+                    if steps != r.steps {
+                        self.write_rule_steps(r.id, &steps)?;
+                    }
                     continue;
                 }
                 let mut to = vec![keep];
@@ -333,7 +350,7 @@ impl Store {
                 // Two rules that now say the same thing become one.
                 let same = seen
                     .iter()
-                    .any(|x| (&x.patterns, &x.steps) == (&to, &r.steps));
+                    .any(|x| (&x.patterns, &x.steps) == (&to, &steps));
                 if same {
                     self.0
                         .execute("DELETE FROM rules WHERE id = ?1", [r.id])
@@ -341,7 +358,12 @@ impl Store {
                     continue;
                 }
                 self.write_rule_patterns(r.id, &to)?;
-                seen.push(Rule { patterns: to, ..r });
+                self.write_rule_steps(r.id, &steps)?;
+                seen.push(Rule {
+                    patterns: to,
+                    steps,
+                    ..r
+                });
             }
             for p in &parts {
                 if p.id == keep {
@@ -410,14 +432,19 @@ impl Store {
                 added += 1;
             }
             let flow = Step::simple("", &s.category, &[]);
-            let have = self
+            let seeded: i64 = self.0.query_row(
+                "SELECT COUNT(*) FROM rules WHERE seed = ?1",
+                [&s.merchant],
+                |r| r.get(0),
+            )?;
+            let same = self
                 .rules()?
                 .iter()
-                .any(|r| r.patterns.contains(&id) && r.steps == flow);
-            if !have {
+                .any(|r| r.patterns == [id] && r.steps == flow);
+            if seeded == 0 && !same {
                 self.0.execute(
-                    "INSERT INTO rules (pos, patterns, steps, builtin) VALUES (?1, json_array(?2), ?3, 1)",
-                    params![i as i64, id, rules::to_text(&flow)],
+                    "INSERT INTO rules (pos, patterns, steps, builtin, seed) VALUES (?1, json_array(?2), ?3, 1, ?4)",
+                    params![i as i64, id, rules::to_text(&flow), s.merchant],
                 )?;
                 self.keep_category(&s.category)?;
                 added += 1;
@@ -432,7 +459,7 @@ impl Store {
     pub fn rules(&self) -> DbResult<Vec<Rule>> {
         let mut q = self
             .0
-            .prepare("SELECT id, patterns, steps, builtin FROM rules ORDER BY builtin, pos, id")?;
+            .prepare("SELECT id, patterns, steps, builtin, off, changed FROM rules ORDER BY builtin, pos, id")?;
         q.query_map([], |r| {
             Ok(Rule {
                 id: r.get(0)?,
@@ -440,6 +467,8 @@ impl Store {
                 steps: rules::from_text(&r.get::<_, String>(2)?)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
                 builtin: r.get::<_, i64>(3)? != 0,
+                off: r.get::<_, i64>(4)? != 0,
+                changed: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect()
@@ -450,7 +479,7 @@ impl Store {
         if patterns.is_empty() {
             return Err("A rule needs a pattern.".into());
         }
-        for p in patterns {
+        for p in patterns.iter().chain(&rules::gives(steps).patterns) {
             let n: i64 = self
                 .0
                 .query_row(
@@ -541,20 +570,55 @@ impl Store {
         })
     }
 
-    /// Change a rule. A built-in rule that is changed becomes the user's.
+    /// Change a rule. A system flow stays one, and is marked as changed.
     pub fn update_rule(&self, id: i64, patterns: &[i64], steps: &[Step]) -> Res<()> {
         let steps = self.check_rule(patterns, steps)?;
         self.atomic(|| {
-            // A built-in rule that changes joins the end of the user's list.
             self.0
-                .execute(
-                    "UPDATE rules SET builtin = 0, pos = (SELECT COALESCE(MAX(pos), -1) + 1 FROM rules WHERE builtin = 0)
-                     WHERE id = ?1 AND builtin <> 0",
-                    [id],
-                )
+                .execute("UPDATE rules SET changed = builtin WHERE id = ?1", [id])
                 .map_err(db)?;
             self.write_rule_patterns(id, patterns)?;
             self.write_rule_steps(id, &steps)?;
+            self.apply_rules(false).map(|_| ())
+        })
+    }
+
+    /// Disable a flow, or enable it again.
+    pub fn set_rule_off(&self, id: i64, off: bool) -> Res<()> {
+        self.atomic(|| {
+            self.0
+                .execute("UPDATE rules SET off = ?2 WHERE id = ?1", params![id, off])
+                .map_err(db)?;
+            self.apply_rules(false).map(|_| ())
+        })
+    }
+
+    /// Put a system flow back as it came with the app. Its pattern is made again if it is gone.
+    pub fn restore_rule(&self, id: i64) -> Res<()> {
+        let merchant: Option<String> = self
+            .0
+            .query_row("SELECT seed FROM rules WHERE id = ?1", [id], |r| r.get(0))
+            .map_err(db)?;
+        let seed = patterns::seed()
+            .into_iter()
+            .find(|s| merchant.as_deref() == Some(s.merchant.as_str()))
+            .ok_or("This flow did not come with the app.")?;
+        self.atomic(|| {
+            let pattern = match self.find_pattern(&seed.merchant).map_err(db)? {
+                Some(p) => p,
+                None => {
+                    let p = self.add_pattern(&seed.merchant, std::slice::from_ref(&seed.regex))?;
+                    self.0
+                        .execute("UPDATE pattern_groups SET builtin = 1 WHERE id = ?1", [p])
+                        .map_err(db)?;
+                    p
+                }
+            };
+            self.write_rule_patterns(id, &[pattern])?;
+            self.write_rule_steps(id, &Step::simple("", &seed.category, &[]))?;
+            self.0
+                .execute("UPDATE rules SET changed = 0 WHERE id = ?1", [id])
+                .map_err(db)?;
             self.apply_rules(false).map(|_| ())
         })
     }
@@ -1219,6 +1283,49 @@ mod tests {
             .collect();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].patterns, [c]);
+    }
+
+    #[test]
+    fn a_system_flow_can_be_disabled_edited_and_restored() {
+        let s = store();
+        let swiggy = s.find_pattern("Swiggy").unwrap().unwrap();
+        let flow = s
+            .rules()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.patterns == [swiggy])
+            .unwrap();
+        let food = |s: &Store| {
+            cats(s)
+                .iter()
+                .filter(|c| c.as_deref() == Some("Food"))
+                .count()
+        };
+        let before = food(&s);
+        assert!(before > 0);
+        s.set_rule_off(flow.id, true).unwrap();
+        assert_eq!(food(&s), 0);
+        s.set_rule_off(flow.id, false).unwrap();
+        s.update_rule(flow.id, &[swiggy], &Step::simple("", "Treats", &[]))
+            .unwrap();
+        let now = |s: &Store| {
+            s.rules()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == flow.id)
+                .unwrap()
+        };
+        assert!(now(&s).builtin && now(&s).changed);
+        // Restoring built-ins does not add a second copy of an edited flow.
+        assert_eq!(s.restore_builtins().unwrap(), 0);
+        s.restore_rule(flow.id).unwrap();
+        assert_eq!(now(&s), flow);
+        assert_eq!(food(&s), before);
+        let mine = s
+            .add_rule(&[swiggy], &Step::simple("", "Mine", &[]))
+            .unwrap();
+        assert_eq!(s.rules().unwrap()[0].id, mine);
+        assert!(s.restore_rule(mine).is_err());
     }
 
     #[test]

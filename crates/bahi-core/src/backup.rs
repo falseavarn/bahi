@@ -111,7 +111,10 @@ pub struct RuleData {
     pub patterns: Vec<String>,
     /// The flow of boxes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<Step>,
+    pub steps: Vec<Step<String>>,
+    /// The user disabled the flow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
     /// An earlier file wrote one condition, category and tags in place of `steps`.
     #[serde(default, skip_serializing)]
     filter: String,
@@ -122,7 +125,7 @@ pub struct RuleData {
 }
 
 impl RuleData {
-    fn flow(&self) -> Vec<Step> {
+    fn flow(&self) -> Vec<Step<String>> {
         if self.steps.is_empty() {
             Step::simple(&self.filter, &self.category, &self.tags)
         } else {
@@ -183,7 +186,13 @@ pub fn groups_and_rules(patterns: &[Pattern], rules: &[Rule]) -> (Vec<GroupData>
                 .collect();
             (!labels.is_empty()).then(|| RuleData {
                 patterns: labels,
-                steps: r.steps.clone(),
+                steps: rules::map_patterns(&r.steps, &|id| {
+                    patterns
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .map(|p| p.label.clone())
+                }),
+                off: r.off,
                 filter: String::new(),
                 category: String::new(),
                 tags: vec![],
@@ -234,7 +243,7 @@ impl Backup {
 }
 
 /// Every condition can be read and every tag is a tag.
-fn check_flow(steps: &[Step], bad_tag: &dyn Fn(&str) -> String) -> Result<(), String> {
+fn check_flow(steps: &[Step<String>], bad_tag: &dyn Fn(&str) -> String) -> Result<(), String> {
     for s in steps {
         match s {
             Step::Add { tags: list, .. } => {
@@ -242,7 +251,7 @@ fn check_flow(steps: &[Step], bad_tag: &dyn Fn(&str) -> String) -> Result<(), St
                     tags::normalize(t).ok_or_else(|| bad_tag(t))?;
                 }
             }
-            Step::If { when, yes, no } => {
+            Step::If { when, yes, no, .. } => {
                 crate::filter::RuleFilter::parse(when)
                     .map_err(|m| format!("bad rule condition \"{when}\": {m}"))?;
                 check_flow(yes, bad_tag)?;
@@ -354,7 +363,7 @@ impl Store {
             }
         }
         for r in rules {
-            for label in &r.patterns {
+            for label in r.patterns.iter().chain(&rules::gives(&r.flow()).patterns) {
                 let key = label.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !labels.contains(&key.to_lowercase()) {
                     return Err(format!(
@@ -423,21 +432,35 @@ impl Store {
                         format!("a rule in the backup needs the pattern \"{label}\"")
                     })?);
                 }
-                let mut want = r.flow();
+                // The boxes name patterns by label. All of them were checked above.
+                let mut ids = std::collections::HashMap::new();
+                for label in rules::gives(&r.flow()).patterns {
+                    if let Some(id) = s.find_pattern(&label).map_err(e)? {
+                        ids.insert(label, id);
+                    }
+                }
+                let mut want = rules::map_patterns(&r.flow(), &|label| ids.get(label).copied());
                 rules::edit_adds(&mut want, &mut |category, tags| {
                     *category = category.trim().to_string();
                     *tags = tags.iter().filter_map(|t| tags::normalize(t)).collect();
                     tags.sort();
                     tags.dedup();
                 });
-                let exists = s
+                let found = s
                     .rules()
                     .map_err(e)?
                     .into_iter()
-                    .any(|x| x.patterns == patterns && x.steps == want);
-                if !exists {
-                    s.add_rule(&patterns, &want)?;
-                    out.rules_added += 1;
+                    .find(|x| x.patterns == patterns && x.steps == want)
+                    .map(|x| x.id);
+                let id = match found {
+                    Some(id) => id,
+                    None => {
+                        out.rules_added += 1;
+                        s.add_rule(&patterns, &want)?
+                    }
+                };
+                if r.off {
+                    s.set_rule_off(id, true)?;
                 }
             }
             for (bank, a, txns) in parsed {

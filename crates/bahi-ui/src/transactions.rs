@@ -748,7 +748,7 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         .filter(|t| app.transactions.picked.contains(&t.id))
         .flat_map(|t| t.tags.clone())
         .collect();
-    let all_tags: Vec<String> = app.data.tags.iter().map(|t| t.0.clone()).collect();
+    cats.sort_by_key(|c| c.to_lowercase());
     let busy = app.saving;
     let visible: HashSet<i64> = shown.iter().map(|&i| app.data.txs[i].id).collect();
     let hidden = app
@@ -757,7 +757,7 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         .iter()
         .filter(|id| !visible.contains(id))
         .count();
-    let (mut apply, mut pattern) = (false, false);
+    let (mut apply, mut rule, mut pattern) = (false, false, false);
     let s = &mut app.transactions;
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -777,8 +777,11 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                 s.picked.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pattern = ui
+                rule = ui
                     .add_enabled(n > 0, fastframe_ui::Button::new("Make a rule from these"))
+                    .clicked();
+                pattern = ui
+                    .add_enabled(n > 0, fastframe_ui::Button::new("Make a pattern"))
                     .clicked();
             });
         });
@@ -790,27 +793,21 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 ui.vertical(|ui| {
                     ui.label(theme::muted("Category"));
-                    ui.add_enabled(
-                        !s.bulk.reset,
-                        Combobox::new("bulk_cat", &mut s.bulk.category)
-                            .placeholder("Leave as it is")
-                            .highlight_matches(true)
-                            .width(190.0)
-                            .items(pairs(cats))
-                            .cleanable(true)
-                            .create(|t| t.trim().to_owned()),
-                    );
+                    ui.add_enabled_ui(!s.bulk.reset, |ui| {
+                        // A new name is made only when the change is applied.
+                        crate::patterns::category_picker(
+                            ui,
+                            "bulk_cat",
+                            &mut s.bulk.category,
+                            &cats,
+                            "Leave as it is",
+                            190.0,
+                        );
+                    });
                 });
                 ui.vertical(|ui| {
                     ui.label(theme::muted("Add tags"));
-                    ui.add(
-                        Combobox::multiple("bulk_add", &mut s.bulk.add)
-                            .placeholder("None")
-                            .highlight_matches(true)
-                            .width(200.0)
-                            .items(pairs(all_tags))
-                            .create(|t| bahi_core::tags::normalize(t).unwrap_or_default()),
-                    );
+                    crate::patterns::tag_picker(ui, "bulk_add", &mut s.bulk.add, &app.data, "None", 200.0);
                 });
                 ui.vertical(|ui| {
                     ui.label(theme::muted("Remove tags"));
@@ -833,7 +830,6 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                     .on_hover_text("Drop the hand edits of these rows, so the rules set their category and tags again");
                 });
             });
-            s.bulk.add.retain(|g| !g.is_empty());
             s.bulk.remove.retain(|g| !g.is_empty());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -863,6 +859,12 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         });
     });
     if pattern {
+        let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
+        app.patterns.start_pattern(&app.data, &ids);
+        app.transactions.picked.clear();
+        app.screen = Screen::Patterns;
+    }
+    if rule {
         let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
         app.patterns.start_rule(&app.data, &ids);
         app.transactions.picked.clear();
