@@ -25,7 +25,8 @@ use bahi_core::{
     store::Store,
 };
 use data::Data;
-use eframe::egui::{self, RichText, vec2};
+use eframe::egui::{self, vec2};
+use fastframe_ui::{Notification, NotificationPlacement, Notifications};
 use std::{
     path::PathBuf,
     sync::{
@@ -127,7 +128,10 @@ pub struct App {
     /// `None` means all accounts.
     pub account: Option<i64>,
     pub include_transfers: bool,
+    /// Shown as a toast on the next frame.
     pub error: Option<String>,
+    /// What just worked, shown as a toast on the next frame.
+    pub done: Option<String>,
     pub jobs: Vec<Job>,
     next_job: u64,
     tx: Sender<Parsed>,
@@ -176,6 +180,7 @@ impl App {
             account: None,
             include_transfers: false,
             error: None,
+            done: None,
             jobs: Vec::new(),
             next_job: 1,
             tx,
@@ -212,6 +217,14 @@ impl App {
             Options { exclude: vec![] }
         } else {
             Options::default()
+        }
+    }
+
+    /// Say how a change went.
+    pub fn report<T>(&mut self, result: Result<T, String>, said: &str) {
+        match result {
+            Ok(_) => self.done = Some(said.into()),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -254,6 +267,10 @@ impl App {
             let ok = result.is_ok();
             match result {
                 Ok(d) => {
+                    // Inline edits save by themselves and say so in the table. Only Apply toasts.
+                    if self.transactions.applying() {
+                        self.done = Some("Rows updated".into());
+                    }
                     self.data = d;
                     self.patterns.unmatched = None;
                 }
@@ -312,6 +329,10 @@ impl App {
                 Ok((bank, s)) => match self.store.import(bank, &s, &name) {
                     Ok(i) => {
                         self.reload();
+                        self.done = Some(format!(
+                            "{name}: {} new rows, {} already here",
+                            i.added, i.skipped
+                        ));
                         JobState::Done {
                             bank,
                             rows: s.txns.len(),
@@ -319,11 +340,17 @@ impl App {
                             skipped: i.skipped,
                         }
                     }
-                    Err(e) => JobState::Failed(e.to_string()),
+                    Err(e) => {
+                        self.error = Some(format!("{name}: {e}"));
+                        JobState::Failed(e.to_string())
+                    }
                 },
                 Err(Fail::NeedsPassword) => JobState::NeedsPassword,
                 Err(Fail::WrongPassword) => JobState::WrongPassword,
-                Err(Fail::Other(e)) => JobState::Failed(e),
+                Err(Fail::Other(e)) => {
+                    self.error = Some(format!("{name}: {e}"));
+                    JobState::Failed(e)
+                }
             };
         }
     }
@@ -419,24 +446,16 @@ impl App {
         egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
         self.export_window(&ctx);
         self.about_window(&ctx);
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(e) = self.error.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(e).color(theme::WARN));
-                    if ui.add(fastframe_ui::Button::new("Dismiss")).clicked() {
-                        self.error = None;
-                    }
-                });
-            }
-            match self.screen {
-                Screen::Overview => overview::show(self, ui),
-                Screen::Transactions => transactions::show(self, ui),
-                Screen::Outlook => outlook::show(self, ui),
-                Screen::Recurring => recurring::show(self, ui),
-                Screen::Patterns => patterns::show(self, ui),
-                Screen::Accounts => accounts::show(self, ui),
-            }
+        egui::CentralPanel::default().show(ui, |ui| match self.screen {
+            Screen::Overview => overview::show(self, ui),
+            Screen::Transactions => transactions::show(self, ui),
+            Screen::Outlook => outlook::show(self, ui),
+            Screen::Recurring => recurring::show(self, ui),
+            Screen::Patterns => patterns::show(self, ui),
+            Screen::Accounts => accounts::show(self, ui),
         });
+        patterns::popups(self, &ctx);
+        self.toasts(&ctx);
         keep_lists_above_dialogs(&ctx);
     }
 }
@@ -461,6 +480,17 @@ fn keep_lists_above_dialogs(ctx: &egui::Context) {
 }
 
 impl App {
+    fn toasts(&mut self, ctx: &egui::Context) {
+        let at = NotificationPlacement::BottomRight;
+        if let Some(m) = self.done.take() {
+            Notifications::push(ctx, Notification::success(m).placement(at));
+        }
+        if let Some(e) = self.error.take() {
+            Notifications::push(ctx, Notification::error(e).placement(at));
+        }
+        Notifications::show(ctx);
+    }
+
     fn dev_screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, frames)) = &mut self.shot else {
             return;

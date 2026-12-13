@@ -155,7 +155,8 @@ fn a_rule_made_from_ticked_rows_is_saved() {
     w.app.screen = Screen::Transactions;
     w.app.transactions.tick_for_test(&ids);
     w.click("Make a rule from these");
-    assert!(w.app.screen == Screen::Patterns && w.app.patterns.rule_form.open);
+    // A popup over the Transactions screen.
+    assert!(w.app.screen == Screen::Transactions && w.app.patterns.rule_form.open);
     assert!(w.app.patterns.rule_form.new_pattern);
     // The editor is part of the page. A tall window shows its last button.
     w.size.y = 900.0;
@@ -173,7 +174,7 @@ fn the_row_inspector_opens_a_rule() {
     w.app.screen = Screen::Transactions;
     w.app.transactions.selected = Some(0);
     w.click("Make a rule from this");
-    assert!(w.app.screen == Screen::Patterns && w.app.patterns.rule_form.open);
+    assert!(w.app.screen == Screen::Transactions && w.app.patterns.rule_form.open);
 }
 
 #[test]
@@ -465,6 +466,24 @@ fn one_flow_gives_a_category_to_all_and_a_tag_to_each_pattern() {
 }
 
 #[test]
+fn a_flow_is_saved_with_params_and_no_pattern() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    w.click("New flow");
+    w.app.patterns.rule_form.steps = Step::simple("", "", &["spent".into()]);
+    w.settle();
+    w.find("Pick a pattern or give a param.");
+    w.app.patterns.rule_form.when = "-type:debit".into();
+    w.settle();
+    w.find("3 rows go into the flow.");
+    w.click("Save flow");
+    assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
+    assert!(w.app.data.txs.iter().all(|t| t.tags == ["spent"]));
+    w.find("Any pattern");
+}
+
+#[test]
 fn a_system_flow_is_edited_restored_and_disabled() {
     let mut w = Win::new();
     w.size.y = 900.0;
@@ -520,7 +539,7 @@ fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
     w.app.screen = Screen::Transactions;
     w.app.transactions.tick_for_test(&ids);
     w.click("Make a pattern");
-    assert!(w.app.screen == Screen::Patterns && w.app.patterns.pat_form.open);
+    assert!(w.app.screen == Screen::Transactions && w.app.patterns.pat_form.open);
     w.find("Matches 3 rows.");
 
     let cafe = w
@@ -535,6 +554,8 @@ fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
     w.click("Add to pattern");
     w.click("Aaa Test");
     w.click("Add to Aaa Test");
+    assert!(w.app.screen == Screen::Transactions);
+    w.find("Added to Aaa Test");
     assert!(!w.app.patterns.pat_form.open, "{:?}", w.app.error);
     let regexes = &w
         .app

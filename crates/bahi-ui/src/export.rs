@@ -95,6 +95,10 @@ impl App {
             }
             Err(e) => (false, format!("Restore failed: {e}")),
         };
+        match &msg {
+            (true, m) => self.done = Some(m.clone()),
+            (false, m) => self.error = Some(m.clone()),
+        }
         *self.export.message.lock().unwrap() = Some(msg);
         self.export.open = true;
     }
@@ -161,10 +165,18 @@ impl App {
             let result = made
                 .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
                 .map(|()| format!("Saved {}", path.display()));
-            *msg.lock().unwrap() = Some(match result {
+            let at = fastframe_ui::NotificationPlacement::BottomRight;
+            let (ok, text) = match result {
                 Ok(m) => (true, m),
                 Err(e) => (false, format!("Could not save {label}: {e}")),
-            });
+            };
+            let toast = if ok {
+                fastframe_ui::Notification::success(text.clone())
+            } else {
+                fastframe_ui::Notification::error(text.clone())
+            };
+            fastframe_ui::Notifications::push(&ctx, toast.placement(at));
+            *msg.lock().unwrap() = Some((ok, text));
             ctx.request_repaint();
         });
     }

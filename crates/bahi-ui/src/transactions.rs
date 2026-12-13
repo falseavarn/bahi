@@ -96,6 +96,16 @@ impl State {
         self.picked.extend(ids);
     }
 
+    /// The save now running came from the Apply button.
+    pub fn applying(&self) -> bool {
+        self.bulk_saving
+    }
+
+    /// Untick all rows, after a popup saved what they were ticked for.
+    pub fn clear_picked(&mut self) {
+        self.picked.clear();
+    }
+
     fn waiting(&self) -> usize {
         self.pending_cat.len() + self.pending_tags.len()
     }
@@ -512,7 +522,6 @@ fn inspector(app: &mut App, ui: &mut egui::Ui, i: usize) {
     });
     if rule {
         app.patterns.start_rule(&app.data, &[id]);
-        app.screen = Screen::Patterns;
     }
     if reset {
         app.save_edits(&ui.ctx().clone(), vec![Edit::Reset(id)]);
@@ -873,14 +882,10 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
     if pattern || add_to.is_some() {
         let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
         app.patterns.start_pattern(&app.data, &ids, add_to);
-        app.transactions.picked.clear();
-        app.screen = Screen::Patterns;
     }
     if rule {
         let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
         app.patterns.start_rule(&app.data, &ids);
-        app.transactions.picked.clear();
-        app.screen = Screen::Patterns;
     }
     if apply {
         let b = &app.transactions.bulk;

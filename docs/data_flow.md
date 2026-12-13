@@ -49,7 +49,7 @@ Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-n
 
 ## Categories, patterns, rules, tags (CRUD)
 
-UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows. "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern. "Add to pattern" opens the same dialog with the label of the chosen pattern.
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows, in a popup on the screen that asked (`patterns::popups`). "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern. "Add to pattern" opens the same dialog with the label of the chosen pattern.
 
 `patterns.rs` `rule_editor` edits a flow of boxes (`rules::Step`) in the Rules list. It keeps a new pattern, category and tag in the form and saves them with the flow. `Store::set_rule_off` and `Store::restore_rule` change a system flow. `rules::Sorter` runs each flow from top to bottom. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
 
@@ -60,3 +60,7 @@ All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app da
 ## Recurring
 
 `Data::load` gives `Data::version`. `recurring::show` (UI) calls `bahi_core::recurring::detect(Data::recurring_input(account), no excluded category, as_of)` when `(version, account)` changes. `recurring_input` pairs each row with its narration, so `detect` can name a row that has no merchant, and keeps the series in `State`. `State::reload` reads `Store::rec_groups`, `rec_assign` and `rec_rules`. Each series gets its group from `recurring::group_of`: a hand pick first, then the first matching rule, else none. Group, rule and hand-pick changes go straight to the `Store` (small tables, on the UI thread), then `State::reload` runs again. The series are not stored, so a new statement changes them at the next `Data::load`.
+
+## Toasts
+
+A change that works sets `App::done`. A failure sets `App::error`. `App::toasts` (`main.rs`) shows each as a toast at the bottom right on the next frame. An error toast stays until you close it. The export worker thread pushes its own toast.

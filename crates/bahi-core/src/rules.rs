@@ -163,6 +163,12 @@ pub fn edit_adds<P>(steps: &mut Vec<Step<P>>, f: &mut impl FnMut(&mut String, &m
     prune(steps);
 }
 
+/// Does a flow leave some rows out? It does with patterns, or when every top box is an If box
+/// (the params of the Filter box are one). Else it would give its result to every row.
+pub fn narrowed<P>(patterns: &[P], steps: &[Step<P>]) -> bool {
+    !patterns.is_empty() || steps.iter().all(|s| matches!(s, Step::If { .. }))
+}
+
 /// Drop the boxes that give nothing: an empty result, or a branch with nothing on either side.
 pub fn prune<P>(steps: &mut Vec<Step<P>>) {
     for s in steps.iter_mut() {
@@ -346,7 +352,8 @@ impl Sorter {
             let at: Vec<usize> = (0..groups.len())
                 .filter(|i| r.patterns.contains(&groups[*i].id))
                 .collect();
-            if at.is_empty() {
+            // A rule with no pattern takes every row. Its boxes do the choosing.
+            if at.is_empty() && !r.patterns.is_empty() {
                 continue;
             }
             compiled.push(Compiled {
@@ -386,7 +393,7 @@ impl Sorter {
             ..Sorted::default()
         };
         for c in &self.rules {
-            if c.groups.iter().any(|&g| hit[g]) {
+            if c.groups.is_empty() || c.groups.iter().any(|&g| hit[g]) {
                 run(&c.steps, t, &hit, &mut out);
             }
         }

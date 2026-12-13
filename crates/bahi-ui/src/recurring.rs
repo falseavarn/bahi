@@ -391,8 +391,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         },
     );
     s.show_lapsed |= unhide;
-    if let Some(e) = &s.error {
-        ui.label(RichText::new(e).color(theme::WARN).size(12.0));
+    if let Some(e) = s.error.take() {
+        app.error = Some(e);
     }
 
     if s.rules_open {

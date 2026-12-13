@@ -289,7 +289,8 @@ impl Store {
                 let rest: Vec<i64> = r.patterns.iter().copied().filter(|p| *p != id).collect();
                 let mut steps = rules::map_patterns(&r.steps, &|p| (*p != id).then_some(*p));
                 rules::prune(&mut steps);
-                if rest.is_empty() || steps.is_empty() {
+                // A rule that loses its last pattern would widen to every row, so it goes too.
+                if (rest.is_empty() && !r.patterns.is_empty()) || steps.is_empty() {
                     self.0
                         .execute("DELETE FROM rules WHERE id = ?1", [r.id])
                         .map_err(db)?;
@@ -477,9 +478,6 @@ impl Store {
 
     /// Check a rule before it is stored. Returns the flow with clean tags and no empty box.
     fn check_rule(&self, patterns: &[i64], steps: &[Step]) -> Res<Vec<Step>> {
-        if patterns.is_empty() {
-            return Err("A rule needs a pattern.".into());
-        }
         for p in patterns.iter().chain(&rules::gives(steps).patterns) {
             let n: i64 = self
                 .0
@@ -497,6 +495,9 @@ impl Store {
         rules::prune(&mut steps);
         if steps.is_empty() {
             return Err("A rule needs a category or at least one tag.".into());
+        }
+        if !rules::narrowed(patterns, &steps) {
+            return Err("A rule needs a pattern or a param.".into());
         }
         Ok(steps)
     }
@@ -1343,6 +1344,29 @@ mod tests {
             .unwrap();
         assert_eq!(s.rules().unwrap()[0].id, mine);
         assert!(s.restore_rule(mine).is_err());
+    }
+
+    #[test]
+    fn a_rule_can_have_params_and_no_pattern() {
+        let s = store();
+        assert!(s.add_rule(&[], &Step::simple("", "All", &[])).is_err());
+        let id = s
+            .add_rule(&[], &Step::simple("-type:debit", "", &["spent".into()]))
+            .unwrap();
+        let tagged = |s: &Store| {
+            s.stored_rows()
+                .unwrap()
+                .iter()
+                .all(|r| r.tags.contains(&"spent".to_string()) == (r.txn.amount < 0))
+        };
+        assert!(tagged(&s));
+        // Deleting a pattern leaves it alone.
+        let p = s.add_pattern("Zed", &["ZZZ".into()]).unwrap();
+        s.delete_pattern(p).unwrap();
+        assert!(s.rules().unwrap().iter().any(|r| r.id == id));
+        let (_, saved) =
+            crate::backup::groups_and_rules(&s.patterns().unwrap(), &s.rules().unwrap());
+        assert!(saved.iter().any(|r| r.patterns.is_empty()));
     }
 
     #[test]

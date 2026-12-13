@@ -163,6 +163,9 @@ impl Data {
         if !r.name.is_empty() {
             return r.name.clone();
         }
+        if r.patterns.is_empty() {
+            return "Any pattern".into();
+        }
         self.rule_patterns(r)
     }
 

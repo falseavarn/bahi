@@ -402,3 +402,20 @@ Rejected: a table of changes (the founder refused a new table).
 Reason: the founder wants to name rules.
 Decision: the column `rules.name` holds an optional name. The lists show it in place of the pattern labels. Restore of a system flow removes its name.
 Rejected: the name inside the flow TOML (each flow rewrite would have to keep it).
+
+## 2026-12-13: Patterns are optional on a rule
+
+Reason: the founder wants a rule that has only params in its Filter box.
+Decision: a rule needs a pattern, or every top box must be an If box. A rule with no pattern runs on every row. A rule that loses its last pattern is deleted, because it would then take every row.
+Rejected: a rule with no condition at all (one wrong save would categorize every row).
+Replaces: "a rule needs one or more patterns".
+
+## 2026-12-13: Transactions makes patterns and rules in popups
+
+Reason: the founder does not want to leave Transactions to make a pattern or a rule.
+Decision: `patterns::popups` draws the pattern dialog and a rule popup on any screen. The rule popup uses the same editor as the Rules tab. The Rules tab stays inline.
+
+## 2026-12-13: Results show as toasts
+
+Reason: the founder wants to see that a change worked or failed.
+Decision: FastFrame `Notifications`, bottom right. The toasts replace the error line at the top of the screen. Inline cell edits show no toast, because they save by themselves.

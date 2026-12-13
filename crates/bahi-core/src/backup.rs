@@ -186,7 +186,8 @@ pub fn groups_and_rules(patterns: &[Pattern], rules: &[Rule]) -> (Vec<GroupData>
                 .filter_map(|id| patterns.iter().find(|p| p.id == *id))
                 .map(|p| p.label.clone())
                 .collect();
-            (!labels.is_empty()).then(|| RuleData {
+            // A rule whose patterns are all unknown would widen to every row.
+            (!labels.is_empty() || r.patterns.is_empty()).then(|| RuleData {
                 name: r.name.clone(),
                 patterns: labels,
                 steps: rules::map_patterns(&r.steps, &|id| {

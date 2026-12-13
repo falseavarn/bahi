@@ -113,6 +113,8 @@ struct RuleForm {
     when: String,
     /// The boxes after the Filter box.
     steps: Vec<Step>,
+    /// Opened from another screen: it draws in a popup there, not in the Rules list.
+    popup: bool,
     /// Scroll the editor into view on its first frame.
     reveal: bool,
     /// One matcher for each pattern an If box names, with the data version they were made from.
@@ -303,8 +305,6 @@ pub struct State {
     dev_row: Option<usize>,
     cat_form: CatForm,
     tag_form: TagForm,
-    /// Text of the last "restore built-in patterns" answer.
-    note: Option<String>,
     confirm: Option<Pending>,
     /// The color being tried in the picker, and the tag it is for.
     pick: Option<(String, Color32)>,
@@ -331,7 +331,7 @@ impl State {
     /// A dialog is open, so list keys must not fire.
     fn busy(&self) -> bool {
         self.pat_form.open
-            || (self.rule_form.open && self.tab == Tab::Rules)
+            || (self.rule_form.open && (self.rule_form.popup || self.tab == Tab::Rules))
             || self.cat_form.open
             || self.tag_form.open
             || self.confirm.is_some()
@@ -387,7 +387,7 @@ impl State {
             .cloned()
             .collect();
         f.steps = Step::simple("", &category, &tags);
-        self.tab = Tab::Rules;
+        f.popup = true;
         self.rule_form = f;
     }
 
@@ -404,8 +404,6 @@ impl State {
             .collect();
         regexes.sort();
         regexes.dedup();
-        self.tab = Tab::Patterns;
-        self.unclassified = false;
         self.pat_form = PatForm {
             open: true,
             // The label of a pattern that exists adds the regexes to it.
@@ -535,10 +533,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Tab::Tags => tags_view(app, ui),
         });
     let ctx = ui.ctx().clone();
-    pattern_dialog(app, &ctx);
     category_dialog(app, &ctx);
     tag_dialog(app, &ctx);
     confirm_dialog(app, &ctx);
+}
+
+/// The popups that any screen can open: a new pattern, and a new rule made from rows.
+pub fn popups(app: &mut App, ctx: &egui::Context) {
+    pattern_dialog(app, ctx);
+    let f = &app.patterns.rule_form;
+    if !(f.open && f.popup) {
+        return;
+    }
+    let mut open = true;
+    let height = (ctx.content_rect().height() - 180.0).max(240.0);
+    Dialog::new("rule_popup")
+        .title("Make a rule")
+        .width(640.0)
+        .centered()
+        .show(ctx, &mut open, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| rule_editor(app, ui));
+        });
+    if !open {
+        app.patterns.rule_form = RuleForm::default();
+    }
 }
 
 /// Ask before any delete, and before a change that drops hand edits. It runs only when the user
@@ -611,6 +633,15 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     if !ok {
         return;
     }
+    let said = match &pending {
+        Some(Pending::Pattern { .. }) => "Pattern deleted",
+        Some(Pending::Combine { .. }) => "Patterns combined",
+        Some(Pending::Category { .. }) => "Category deleted",
+        Some(Pending::Tag { .. }) => "Tag deleted",
+        Some(Pending::Rule { .. }) => "Flow deleted",
+        Some(Pending::ApplyAll { .. }) => "Rules applied to all rows",
+        None => "",
+    };
     let result = match pending {
         Some(Pending::Pattern { id, .. }) => app.store.delete_pattern(id).map(|_| ()),
         Some(Pending::Combine { ids, label }) => app
@@ -623,9 +654,7 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         Some(Pending::ApplyAll { .. }) => app.store.apply_rules(true).map(|_| ()),
         None => Ok(()),
     };
-    if let Err(e) = result {
-        app.error = Some(e);
-    }
+    app.report(result, said);
     app.reload();
 }
 
@@ -893,15 +922,20 @@ fn do_act(app: &mut App, act: Option<Act>) {
             app.patterns.rule_form = RuleForm::edit(r);
         }
         Act::ToggleRule(id, off) => {
-            if let Err(e) = app.store.set_rule_off(id, off) {
-                app.error = Some(e);
-            }
+            let result = app.store.set_rule_off(id, off);
+            app.report(
+                result,
+                if off {
+                    "Flow turned off"
+                } else {
+                    "Flow turned on"
+                },
+            );
             app.reload();
         }
         Act::RestoreRule(id) => {
-            if let Err(e) = app.store.restore_rule(id) {
-                app.error = Some(e);
-            }
+            let result = app.store.restore_rule(id);
+            app.report(result, "Flow restored");
             app.reload();
         }
         Act::DeleteRule(id) => app.patterns.confirm = Some(Pending::Rule { id }),
@@ -1092,15 +1126,12 @@ fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
             .on_hover_text("Adds back a built-in pattern or rule that you deleted or changed. Your changes stay.")
             .clicked()
         {
-            app.patterns.note = Some(match app.store.restore_builtins() {
-                Ok(0) => "Every built-in pattern and rule is here already.".to_string(),
-                Ok(n) => format!("{n} built-in patterns and rules came back."),
-                Err(e) => e,
-            });
+            match app.store.restore_builtins() {
+                Ok(0) => app.done = Some("Every built-in pattern and rule is here already.".into()),
+                Ok(n) => app.done = Some(format!("{n} built-in patterns and rules came back.")),
+                Err(e) => app.error = Some(e),
+            }
             app.reload();
-        }
-        if let Some(n) = &app.patterns.note {
-            ui.label(theme::muted(n).size(12.0));
         }
     });
     if editing {
@@ -1434,7 +1465,7 @@ fn editor_open() -> egui::Id {
 }
 
 fn rules_view(app: &mut App, ui: &mut egui::Ui) {
-    let open = app.patterns.rule_form.open;
+    let open = app.patterns.rule_form.open && !app.patterns.rule_form.popup;
     ui.data_mut(|d| d.insert_temp(editor_open(), open));
     let mut apply_all = false;
     ui.horizontal(|ui| {
@@ -1491,7 +1522,7 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     }
     // A new flow, or one the list does not show now, opens above the list.
     let editing = app.patterns.rule_form.editing;
-    if app.patterns.rule_form.open && !list.iter().any(|(_, r)| Some(r.id) == editing) {
+    if open && !list.iter().any(|(_, r)| Some(r.id) == editing) {
         rule_editor(app, ui);
     }
     rule_header(ui, true);
@@ -1501,7 +1532,7 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
     let key = nav_keys(ui, &mut nav, list.len(), enabled);
     for (i, (pos, r)) in list.iter().enumerate() {
         // The open flow takes the place of its row.
-        if app.patterns.rule_form.open && app.patterns.rule_form.editing == Some(r.id) {
+        if open && app.patterns.rule_form.editing == Some(r.id) {
             rule_editor(app, ui);
             continue;
         }
@@ -1868,6 +1899,11 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
     if submit {
         let f = &app.patterns.pat_form;
         let list = f.list();
+        let said = match (f.editing, &existing) {
+            (Some(_), _) => "Pattern saved".to_string(),
+            (None, Some((_, label))) => format!("Added to {label}"),
+            (None, None) => format!("Pattern {} added", f.label.trim()),
+        };
         let saved = match (f.editing, &existing) {
             (Some(id), _) => app.store.update_pattern(id, &f.label, &list),
             (None, Some((id, _))) => app
@@ -1878,6 +1914,8 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
         match saved {
             Ok(()) => {
                 app.patterns.pat_form = PatForm::default();
+                app.done = Some(said);
+                app.transactions.clear_picked();
                 app.reload();
             }
             Err(e) => app.error = Some(e),
@@ -2264,6 +2302,8 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
             regexes.push(f.regex.clone());
         }
         let hits = match Probe::new(&regexes, "") {
+            // With no pattern, every row goes on to the params and the If boxes.
+            _ if f.patterns.is_empty() && !f.new_pattern => (0..data.txs.len()).collect(),
             Ok(p) if !regexes.is_empty() => (0..data.txs.len())
                 .filter(|&i| p.matches(&data.txs[i].txn))
                 .collect(),
@@ -2333,7 +2373,7 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
                         ui,
                         "rule_pattern",
                         &mut f.patterns,
-                        "Pick one or more",
+                        "Any pattern",
                         &patterns,
                     );
                     if f.new_pattern {
@@ -2394,7 +2434,7 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
             let has_pattern = if f.new_pattern {
                 !f.label.trim().is_empty() && !f.regex.trim().is_empty()
             } else {
-                !f.patterns.is_empty()
+                rules::narrowed(&f.patterns, &f.flow())
             };
             let ready = has_pattern && !f.flow().is_empty() && problem.is_none();
             let top = head
@@ -2412,7 +2452,9 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new(title).size(16.0).strong());
             if ui
                 .add_enabled(ready, theme::submit_button(ready, "Save flow"))
-                .on_disabled_hover_text("Pick a pattern, and give a category or at least one tag")
+                .on_disabled_hover_text(
+                    "Pick a pattern or give a param, and give a category or at least one tag",
+                )
                 .clicked()
             {
                 submit = true;
@@ -2423,8 +2465,7 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
                     .on_hover_text(p);
             } else if !has_pattern {
                 ui.add(
-                    egui::Label::new(theme::muted("Pick a pattern to see the rows it matches."))
-                        .truncate(),
+                    egui::Label::new(theme::muted("Pick a pattern or give a param.")).truncate(),
                 );
             } else {
                 let edited = hits.iter().filter(|t| t.edited).count();
@@ -2468,6 +2509,8 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
         match saved {
             Ok(()) => {
                 app.patterns.rule_form = RuleForm::default();
+                app.done = Some("Flow saved".into());
+                app.transactions.clear_picked();
                 app.reload();
             }
             Err(e) => app.error = Some(e),
@@ -2524,6 +2567,7 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
             Ok(()) => {
                 app.patterns.selected = Some(f.name.trim().to_string());
                 app.patterns.cat_form = CatForm::default();
+                app.done = Some("Category saved".into());
                 app.reload();
             }
             Err(e) => app.error = Some(e),
@@ -2632,6 +2676,7 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
         match result {
             Ok(()) => {
                 app.patterns.tag_form = TagForm::default();
+                app.done = Some("Tag saved".into());
                 app.reload();
             }
             Err(e) => app.error = Some(e),
@@ -2922,6 +2967,7 @@ fn apply(app: &mut App, action: Option<Action>) {
                         app.patterns.prompts.remove(&k);
                     }
                     app.patterns.done += 1;
+                    app.done = Some("Saved".into());
                     app.reload();
                 }
                 Err(e) => app.error = Some(e),
