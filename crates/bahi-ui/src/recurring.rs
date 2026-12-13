@@ -39,7 +39,7 @@ pub struct State {
     by_hand: HashMap<String, String>,
     rules: Vec<Rule>,
     // The series, found again only when the data, the account or the transfers switch changes.
-    key: Option<(u64, Option<i64>, bool)>,
+    key: Option<(u64, Option<i64>)>,
     series: Vec<Series>,
 }
 
@@ -106,10 +106,10 @@ fn empty(ui: &mut egui::Ui, hidden_lapsed: usize) {
     ui.add_space(16.0);
     ui.label("No recurring charges to show.");
     ui.label(theme::muted(
-        "A charge counts when the same merchant is paid on a steady rhythm: daily (7 payments), weekly (4), monthly (3) or quarterly (3).",
+        "A charge counts when the same payee is paid on a steady rhythm: daily (7 payments), weekly (4), monthly (3) or quarterly (3).",
     ));
     ui.label(theme::muted(
-        "A row needs a merchant, so add a pattern for any charge you expect here (Categories, Unclassified).",
+        "A charge no pattern matches is found by the words in its narration, and shows as Uncategorized.",
     ));
     if hidden_lapsed > 0 {
         ui.label(theme::muted(format!("{hidden_lapsed} lapsed charges are hidden. Tick Show lapsed to see them.")));
@@ -129,9 +129,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label(theme::muted("Import a statement on the Accounts screen (Ctrl+6)."));
         return;
     };
-    let key = (app.data.version, app.account, app.include_transfers);
+    let key = (app.data.version, app.account);
     let stale = app.recurring.key != Some(key);
-    let found = stale.then(|| recurring::detect(&app.data.rows(app.account), &app.options(), as_of));
+    let found = stale.then(|| recurring::detect(&app.data.recurring_input(app.account), &bahi_core::reports::Options { exclude: vec![] }, as_of));
     let s = &mut app.recurring;
     if let Some(found) = found {
         s.series = found;
@@ -324,11 +324,12 @@ fn table(ui: &mut egui::Ui, s: &mut State, store: &Store, listed: &[usize], plac
     let columns = [
         Column::new("name", "Merchant").width(190.0),
         Column::new("group", "Group").width(260.0),
-        Column::new("every", "Repeats").width(90.0),
+        Column::new("category", "Category").width(130.0),
+        Column::new("every", "Repeats").width(85.0),
         Column::new("amount", "Usual amount").width(120.0).text_right(),
         Column::new("month", "A month").width(110.0).text_right(),
         Column::new("last", "Last paid").width(110.0),
-        Column::new("next", "Next due").width(170.0),
+        Column::new("next", "Next due").width(150.0),
         Column::new("times", "Times").width(60.0).text_right().fill(),
     ];
     let mut assign: Vec<(String, Option<String>)> = Vec::new();
@@ -378,19 +379,27 @@ fn table(ui: &mut egui::Ui, s: &mut State, store: &Store, listed: &[usize], plac
                     assign.push((x.merchant.clone(), v));
                 }
             }
-            2 => {
+            2 => match x.category.as_deref() {
+                Some(c) => {
+                    cell.label(ui, c);
+                }
+                None => {
+                    cell.label(ui, theme::muted("Uncategorized")).on_hover_text("No pattern gives this charge a category yet");
+                }
+            },
+            3 => {
                 cell.label(ui, x.cadence.name());
             }
-            3 => {
+            4 => {
                 cell.label(ui, theme::num(theme::inr(x.amount, false), None));
             }
-            4 => {
+            5 => {
                 cell.label(ui, theme::num(theme::inr(x.per_month(), false), Some(theme::MUTED)));
             }
-            5 => {
+            6 => {
                 cell.label(ui, x.last.format("%d %b %Y").to_string());
             }
-            6 => {
+            7 => {
                 if x.active {
                     let due = x.next.format("%d %b %Y").to_string();
                     cell.label(ui, if x.next < as_of { format!("{due} (overdue)") } else { due });

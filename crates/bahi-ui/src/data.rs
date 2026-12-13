@@ -107,6 +107,19 @@ impl Data {
             .collect()
     }
 
+    /// The rows for the Recurring screen: each with its narration, so a charge that no pattern
+    /// labels can still be found.
+    pub fn recurring_input(&self, account: Option<i64>) -> Vec<(Row, String)> {
+        self.txs
+            .iter()
+            .filter(|t| account.is_none_or(|a| a == t.account_id))
+            .map(|t| {
+                let r = Row { date: t.txn.date, amount: t.txn.amount, category: t.category.clone(), merchant: t.merchant.clone() };
+                (r, t.txn.narration.clone())
+            })
+            .collect()
+    }
+
     /// Sum of each selected account's latest balance.
     pub fn balance(&self, account: Option<i64>) -> i64 {
         self.accounts

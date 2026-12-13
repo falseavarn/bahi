@@ -522,6 +522,9 @@ impl App {
             if matches!(self.screen, Screen::Overview | Screen::Transactions | Screen::Outlook | Screen::Recurring) {
                 let items: Vec<_> = self.data.accounts.iter().map(|a| (a.account.id, data::account_name(&a.account))).collect();
                 theme::dropdown(ui, "account_filter", &mut self.account, "All accounts", 240.0, items);
+            }
+            // Recurring lists transfers too (an SIP, money to family), so it has no such box.
+            if matches!(self.screen, Screen::Overview | Screen::Transactions | Screen::Outlook) {
                 ui.add(fastframe_ui::Toggle::new(&mut self.include_transfers, "Count transfers").style(&fastframe_ui::toggle_styles::Checkbox))
                     .on_hover_text(format!("Transfers are payments between people and moves between your own accounts ({} rows matched across your accounts). They are left out of spending and income by default.", self.data.own_moves));
             }
