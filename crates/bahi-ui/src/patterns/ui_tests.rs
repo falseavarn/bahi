@@ -518,5 +518,28 @@ fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
     w.click("Make a pattern");
     assert!(w.app.screen == Screen::Patterns && w.app.patterns.pat_form.open);
     w.find("Matches 3 rows.");
+
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Aaa Test", &["NOMATCH".into()])
+        .unwrap();
+    w.app.reload();
+    w.app.patterns.pat_form = Default::default();
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.tick_for_test(&ids);
+    w.click("Add to pattern");
+    w.click("Aaa Test");
+    w.click("Add to Aaa Test");
+    assert!(!w.app.patterns.pat_form.open, "{:?}", w.app.error);
+    let regexes = &w
+        .app
+        .data
+        .patterns
+        .iter()
+        .find(|p| p.id == cafe)
+        .unwrap()
+        .regexes;
+    assert!(regexes.len() > 1 && regexes.contains(&"NOMATCH".to_string()));
     let _ = std::fs::remove_file(&db);
 }

@@ -758,6 +758,15 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         .filter(|id| !visible.contains(id))
         .count();
     let (mut apply, mut rule, mut pattern) = (false, false, false);
+    // A pattern chosen to take the ticked rows too.
+    let mut add_to: Option<i64> = None;
+    let mut patterns: Vec<(i64, String)> = app
+        .data
+        .patterns
+        .iter()
+        .map(|p| (p.id, p.label.clone()))
+        .collect();
+    patterns.sort_by_key(|p| p.1.to_lowercase());
     let s = &mut app.transactions;
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -783,6 +792,9 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
                 pattern = ui
                     .add_enabled(n > 0, fastframe_ui::Button::new("Make a pattern"))
                     .clicked();
+                ui.add_enabled_ui(n > 0, |ui| {
+                    theme::dropdown(ui, "bulk_pattern", &mut add_to, "Add to pattern", 170.0, patterns);
+                });
             });
         });
         ui.add_space(6.0);
@@ -858,9 +870,9 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
             });
         });
     });
-    if pattern {
+    if pattern || add_to.is_some() {
         let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
-        app.patterns.start_pattern(&app.data, &ids);
+        app.patterns.start_pattern(&app.data, &ids, add_to);
         app.transactions.picked.clear();
         app.screen = Screen::Patterns;
     }

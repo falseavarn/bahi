@@ -49,7 +49,7 @@ Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-n
 
 ## Categories, patterns, rules, tags (CRUD)
 
-UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows. "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern.
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows. "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern. "Add to pattern" opens the same dialog with the label of the chosen pattern.
 
 `patterns.rs` `rule_editor` edits a flow of boxes (`rules::Step`) in the Rules list. It keeps a new pattern, category and tag in the form and saves them with the flow. `Store::set_rule_off` and `Store::restore_rule` change a system flow. `rules::Sorter` runs each flow from top to bottom. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
 

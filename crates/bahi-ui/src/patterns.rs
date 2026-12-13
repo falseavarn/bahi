@@ -390,8 +390,8 @@ impl State {
     }
 
     /// Open the pattern dialog for rows of the Transactions screen, by row id, with one regex
-    /// guessed for each different narration.
-    pub fn start_pattern(&mut self, data: &Data, ids: &[i64]) {
+    /// guessed for each different narration. `add_to` names a pattern that takes them.
+    pub fn start_pattern(&mut self, data: &Data, ids: &[i64], add_to: Option<i64>) {
         let rows: Vec<&crate::data::Tx> = data.txs.iter().filter(|t| ids.contains(&t.id)).collect();
         let Some(first) = rows.first() else {
             return;
@@ -406,7 +406,11 @@ impl State {
         self.unclassified = false;
         self.pat_form = PatForm {
             open: true,
-            label: core::guess_merchant(&first.txn.narration),
+            // The label of a pattern that exists adds the regexes to it.
+            label: match add_to {
+                Some(id) => data.pattern_label(id).to_string(),
+                None => core::guess_merchant(&first.txn.narration),
+            },
             regexes: regexes.join("\n"),
             ..Default::default()
         };
