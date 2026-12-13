@@ -3,6 +3,7 @@
 use super::{Pending, Tab};
 use crate::data::Data;
 use crate::{App, Screen, theme};
+use bahi_core::rules::{Step, gives};
 use bahi_core::{Statement, Txn, bank::Bank, store::Store};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, pos2, vec2};
 
@@ -151,7 +152,7 @@ fn a_rule_made_from_ticked_rows_is_saved() {
     assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
     let mine = w.my_rules();
     assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0].category, "Treats");
+    assert_eq!(gives(&mine[0].steps).categories, ["Treats"]);
     assert!(w.app.data.txs.iter().all(|t| t.merchant.is_some()));
 }
 
@@ -225,7 +226,10 @@ fn a_dropdown_list_stays_above_its_dialog() {
     // The second press lands on the dialog again while the list is open.
     w.click("Trea");
     w.click("Treats");
-    assert_eq!(w.app.patterns.rule_form.category.as_deref(), Some("Treats"));
+    assert_eq!(
+        gives(&w.app.patterns.rule_form.steps).categories,
+        ["Treats"]
+    );
 }
 
 #[test]
@@ -268,10 +272,10 @@ fn a_typed_category_and_tag_are_made_only_with_the_rule() {
             w.app.store.tag_colors().unwrap().contains_key("party"),
         )
     };
-    let f = &w.app.patterns.rule_form;
+    let g = gives(&w.app.patterns.rule_form.steps);
     assert_eq!(
-        (f.category.as_deref(), &f.tags[..]),
-        (Some("Gifts"), &["party".to_string()][..])
+        (g.categories, g.tags),
+        (vec!["Gifts".to_string()], vec!["party".to_string()])
     );
     assert_eq!(made(&w), (false, false));
     let cafe = w
@@ -328,4 +332,51 @@ fn two_ticked_patterns_are_combined() {
         .unwrap();
     assert_eq!(joined.regexes, ["ONE", "TWO"]);
     assert!(w.app.patterns.combine.is_none());
+}
+
+#[test]
+fn a_flow_with_a_branch_is_built_and_saved() {
+    let mut w = Win::new();
+    // Tall enough to show both branches.
+    w.size.y = 900.0;
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    w.click("New rule");
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Cafe Blue", &["CAFEBLUE".into()])
+        .unwrap();
+    w.app.reload();
+    w.app.patterns.rule_form.patterns = vec![cafe];
+    w.click("Only if");
+    w.find("Write the condition of each If box.");
+    // The Filters list opens above the dialog and writes into the condition.
+    w.click("Filters");
+    let amt = w
+        .texts
+        .iter()
+        .find(|(t, _)| t.starts_with("-amt:  "))
+        .map(|(t, _)| t.clone())
+        .expect("the filter list");
+    w.click(&amt);
+    w.click("-amt:");
+    w.key(Key::End);
+    w.frame(vec![Event::Text(">100".into())]);
+    w.settle();
+    // All three made-up debits are over the amount.
+    w.find("Matches 3 rows now.");
+    w.find("3 rows");
+    w.find("0 rows");
+    w.click("Search tags, or type a new one");
+    w.frame(vec![Event::Text("big".into())]);
+    w.click("Create \"big\"");
+    w.key(Key::Escape);
+    w.click("Add rule");
+    assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
+    assert_eq!(
+        w.my_rules()[0].steps,
+        Step::simple("-amt:>100", "", &["big".into()])
+    );
+    assert!(w.app.data.txs.iter().all(|t| t.tags == ["big"]));
 }

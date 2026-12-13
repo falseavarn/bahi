@@ -7,7 +7,7 @@
 use crate::{
     Txn, patterns,
     patterns::Pattern,
-    rules::{Rule, Sorter},
+    rules::{self, Rule, Sorter, Step},
     store::{Edit, Store},
     tags,
 };
@@ -92,6 +92,33 @@ fn id_array(patterns: &[i64]) -> String {
         }
     }
     format!("[{}]", seen.join(","))
+}
+
+/// The flow with trimmed names, clean tags and conditions that can be read.
+fn clean_steps(steps: &[Step]) -> Res<Vec<Step>> {
+    steps
+        .iter()
+        .map(|s| {
+            Ok(match s {
+                Step::Add { category, tags } => Step::Add {
+                    category: category.trim().to_string(),
+                    tags: clean_tags(tags)?,
+                },
+                Step::If { when, yes, no } => {
+                    let when = when.trim().to_string();
+                    if when.is_empty() {
+                        return Err("A condition box needs a condition.".into());
+                    }
+                    crate::filter::RuleFilter::parse(&when)?;
+                    Step::If {
+                        when,
+                        yes: clean_steps(yes)?,
+                        no: clean_steps(no)?,
+                    }
+                }
+            })
+        })
+        .collect()
 }
 
 impl Store {
@@ -304,10 +331,9 @@ impl Store {
                 let mut to = vec![keep];
                 to.extend(r.patterns.iter().filter(|p| !ids.contains(p)));
                 // Two rules that now say the same thing become one.
-                let same = seen.iter().any(|x| {
-                    (&x.patterns, &x.filter, &x.category, &x.tags)
-                        == (&to, &r.filter, &r.category, &r.tags)
-                });
+                let same = seen
+                    .iter()
+                    .any(|x| (&x.patterns, &x.steps) == (&to, &r.steps));
                 if same {
                     self.0
                         .execute("DELETE FROM rules WHERE id = ?1", [r.id])
@@ -383,16 +409,15 @@ impl Store {
                 )?;
                 added += 1;
             }
-            let have: i64 = self.0.query_row(
-                "SELECT COUNT(*) FROM rules, json_each(rules.patterns) AS p
-                 WHERE p.value = ?1 AND category = ?2 AND filter = ''",
-                params![id, s.category],
-                |r| r.get(0),
-            )?;
-            if have == 0 {
+            let flow = Step::simple("", &s.category, &[]);
+            let have = self
+                .rules()?
+                .iter()
+                .any(|r| r.patterns.contains(&id) && r.steps == flow);
+            if !have {
                 self.0.execute(
-                    "INSERT INTO rules (pos, patterns, category, builtin) VALUES (?1, json_array(?2), ?3, 1)",
-                    params![i as i64, id, s.category],
+                    "INSERT INTO rules (pos, patterns, steps, builtin) VALUES (?1, json_array(?2), ?3, 1)",
+                    params![i as i64, id, rules::to_text(&flow)],
                 )?;
                 self.keep_category(&s.category)?;
                 added += 1;
@@ -405,39 +430,23 @@ impl Store {
 
     /// Every rule in the order it runs: the user's first, then the built-in ones.
     pub fn rules(&self) -> DbResult<Vec<Rule>> {
-        let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
         let mut q = self
             .0
-            .prepare("SELECT rule_id, tag FROM rule_tags ORDER BY tag")?;
-        for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, t) = r?;
-            tags.entry(id).or_default().push(t);
-        }
-        let mut q = self.0.prepare(
-            "SELECT id, patterns, filter, category, builtin FROM rules ORDER BY builtin, pos, id",
-        )?;
+            .prepare("SELECT id, patterns, steps, builtin FROM rules ORDER BY builtin, pos, id")?;
         q.query_map([], |r| {
-            let id: i64 = r.get(0)?;
             Ok(Rule {
-                id,
+                id: r.get(0)?,
                 patterns: ids(&r.get::<_, String>(1)?),
-                filter: r.get(2)?,
-                category: r.get(3)?,
-                tags: tags.get(&id).cloned().unwrap_or_default(),
-                builtin: r.get::<_, i64>(4)? != 0,
+                steps: rules::from_text(&r.get::<_, String>(2)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                builtin: r.get::<_, i64>(3)? != 0,
             })
         })?
         .collect()
     }
 
-    /// Check a rule before it is stored. Returns the category and the clean tags.
-    fn check_rule(
-        &self,
-        patterns: &[i64],
-        filter: &str,
-        category: &str,
-        tags: &[String],
-    ) -> Res<(String, Vec<String>)> {
+    /// Check a rule before it is stored. Returns the flow with clean tags and no empty box.
+    fn check_rule(&self, patterns: &[i64], steps: &[Step]) -> Res<Vec<Step>> {
         if patterns.is_empty() {
             return Err("A rule needs a pattern.".into());
         }
@@ -454,13 +463,12 @@ impl Store {
                 return Err("A rule needs a pattern.".into());
             }
         }
-        crate::filter::RuleFilter::parse(filter)?;
-        let tags = clean_tags(tags)?;
-        let category = category.trim().to_string();
-        if category.is_empty() && tags.is_empty() {
+        let mut steps = clean_steps(steps)?;
+        rules::prune(&mut steps);
+        if steps.is_empty() {
             return Err("A rule needs a category or at least one tag.".into());
         }
-        Ok((category, tags))
+        Ok(steps)
     }
 
     fn write_rule_patterns(&self, id: i64, patterns: &[i64]) -> Res<()> {
@@ -473,32 +481,44 @@ impl Store {
         Ok(())
     }
 
-    fn write_rule_tags(&self, id: i64, tags: &[String]) -> Res<()> {
+    /// Store the flow of a rule, and make the categories and tags it gives.
+    fn write_rule_steps(&self, id: i64, steps: &[Step]) -> Res<()> {
         self.0
-            .execute("DELETE FROM rule_tags WHERE rule_id = ?1", [id])
+            .execute(
+                "UPDATE rules SET steps = ?2 WHERE id = ?1",
+                params![id, rules::to_text(steps)],
+            )
             .map_err(db)?;
-        for t in tags {
-            self.0
-                .execute(
-                    "INSERT INTO rule_tags (rule_id, tag) VALUES (?1, ?2)",
-                    params![id, t],
-                )
-                .map_err(db)?;
+        let gives = rules::gives(steps);
+        for c in &gives.categories {
+            self.keep_category(c).map_err(db)?;
+        }
+        for t in &gives.tags {
             self.ensure_color(t).map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// Change the boxes of every rule. A rule left with nothing to give is deleted.
+    fn rewrite_rules(&self, f: &mut impl FnMut(&mut String, &mut Vec<String>)) -> Res<()> {
+        for mut r in self.rules().map_err(db)? {
+            let before = r.steps.clone();
+            rules::edit_adds(&mut r.steps, f);
+            if r.steps.is_empty() {
+                self.0
+                    .execute("DELETE FROM rules WHERE id = ?1", [r.id])
+                    .map_err(db)?;
+            } else if r.steps != before {
+                self.write_rule_steps(r.id, &r.steps)?;
+            }
         }
         Ok(())
     }
 
     /// A new rule of the user's, last in the user's list. Rows the user did not edit are
     /// sorted again at once.
-    pub fn add_rule(
-        &self,
-        patterns: &[i64],
-        filter: &str,
-        category: &str,
-        tags: &[String],
-    ) -> Res<i64> {
-        let (category, tags) = self.check_rule(patterns, filter, category, tags)?;
+    pub fn add_rule(&self, patterns: &[i64], steps: &[Step]) -> Res<i64> {
+        let steps = self.check_rule(patterns, steps)?;
         self.atomic(|| {
             let pos: i64 = self
                 .0
@@ -510,51 +530,31 @@ impl Store {
                 .map_err(db)?;
             self.0
                 .execute(
-                    "INSERT INTO rules (pos, patterns, filter, category) VALUES (?1, ?2, ?3, ?4)",
-                    params![pos, id_array(patterns), filter.trim(), category],
+                    "INSERT INTO rules (pos, patterns, steps) VALUES (?1, ?2, '')",
+                    params![pos, id_array(patterns)],
                 )
                 .map_err(db)?;
             let id = self.0.last_insert_rowid();
-            self.keep_category(&category).map_err(db)?;
-            self.write_rule_tags(id, &tags)?;
+            self.write_rule_steps(id, &steps)?;
             self.apply_rules(false)?;
             Ok(id)
         })
     }
 
     /// Change a rule. A built-in rule that is changed becomes the user's.
-    pub fn update_rule(
-        &self,
-        id: i64,
-        patterns: &[i64],
-        filter: &str,
-        category: &str,
-        tags: &[String],
-    ) -> Res<()> {
-        let (category, tags) = self.check_rule(patterns, filter, category, tags)?;
+    pub fn update_rule(&self, id: i64, patterns: &[i64], steps: &[Step]) -> Res<()> {
+        let steps = self.check_rule(patterns, steps)?;
         self.atomic(|| {
+            // A built-in rule that changes joins the end of the user's list.
             self.0
                 .execute(
-                    "UPDATE rules SET filter = ?2, category = ?3 WHERE id = ?1",
-                    params![id, filter.trim(), category],
+                    "UPDATE rules SET builtin = 0, pos = (SELECT COALESCE(MAX(pos), -1) + 1 FROM rules WHERE builtin = 0)
+                     WHERE id = ?1 AND builtin <> 0",
+                    [id],
                 )
                 .map_err(db)?;
-            // A built-in rule that changes joins the end of the user's list.
-            let was_builtin: i64 = self
-                .0
-                .query_row("SELECT builtin FROM rules WHERE id = ?1", [id], |r| r.get(0))
-                .map_err(db)?;
-            if was_builtin != 0 {
-                self.0
-                    .execute(
-                        "UPDATE rules SET builtin = 0, pos = (SELECT COALESCE(MAX(pos), -1) + 1 FROM rules WHERE builtin = 0) WHERE id = ?1",
-                        [id],
-                    )
-                    .map_err(db)?;
-            }
-            self.keep_category(&category).map_err(db)?;
             self.write_rule_patterns(id, patterns)?;
-            self.write_rule_tags(id, &tags)?;
+            self.write_rule_steps(id, &steps)?;
             self.apply_rules(false).map(|_| ())
         })
     }
@@ -607,27 +607,40 @@ impl Store {
 
     /// The rules that add `tag`, by rule id.
     pub fn rules_of_tag(&self, tag: &str) -> DbResult<Vec<i64>> {
-        let mut q = self
-            .0
-            .prepare("SELECT rule_id FROM rule_tags WHERE tag = ?1 ORDER BY rule_id")?;
-        q.query_map([tag], |r| r.get(0))?.collect()
+        Ok(self
+            .rules()?
+            .into_iter()
+            .filter(|r| rules::gives(&r.steps).tags.iter().any(|t| t == tag))
+            .map(|r| r.id)
+            .collect())
     }
 
-    /// The tag is added by exactly these rules. Other tags of each rule stay.
+    /// The tag is added by exactly these rules. A rule new to the tag gets it in a box at the
+    /// end of its flow. A rule that loses it keeps its other results.
     pub fn set_tag_rules(&self, tag: &str, ids: &[i64]) -> Res<()> {
         let tag = tags::normalize(tag)
             .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
         self.atomic(|| {
-            self.0
-                .execute("DELETE FROM rule_tags WHERE tag = ?1", [&tag])
-                .map_err(db)?;
-            for id in ids {
-                self.0
-                    .execute(
-                        "INSERT INTO rule_tags (rule_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                        params![id, tag],
-                    )
-                    .map_err(db)?;
+            for mut r in self.rules().map_err(db)? {
+                let has = rules::gives(&r.steps).tags.contains(&tag);
+                let want = ids.contains(&r.id);
+                if want && !has {
+                    r.steps.push(Step::Add {
+                        category: String::new(),
+                        tags: vec![tag.clone()],
+                    });
+                } else if has && !want {
+                    rules::edit_adds(&mut r.steps, &mut |_, tags| tags.retain(|t| *t != tag));
+                } else {
+                    continue;
+                }
+                if r.steps.is_empty() {
+                    self.0
+                        .execute("DELETE FROM rules WHERE id = ?1", [r.id])
+                        .map_err(db)?;
+                } else {
+                    self.write_rule_steps(r.id, &r.steps)?;
+                }
             }
             self.ensure_color(&tag).map_err(db)?;
             self.apply_rules(false).map(|_| ())
@@ -649,12 +662,20 @@ impl Store {
 
     /// Every category with the number of rules that give it, by name.
     pub fn categories(&self) -> DbResult<Vec<(String, usize)>> {
-        let mut q = self.0.prepare(
-            "SELECT c.name, COUNT(r.id) FROM categories c LEFT JOIN rules r ON r.category = c.name
-             GROUP BY c.name ORDER BY c.name COLLATE NOCASE",
-        )?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?
-            .collect()
+        let given: Vec<Vec<String>> = self
+            .rules()?
+            .iter()
+            .map(|r| rules::gives(&r.steps).categories)
+            .collect();
+        let mut q = self
+            .0
+            .prepare("SELECT name FROM categories ORDER BY name COLLATE NOCASE")?;
+        q.query_map([], |r| {
+            let name: String = r.get(0)?;
+            let n = given.iter().filter(|c| c.contains(&name)).count();
+            Ok((name, n))
+        })?
+        .collect()
     }
 
     pub fn add_category(&self, name: &str) -> Res<()> {
@@ -699,12 +720,15 @@ impl Store {
         self.atomic(|| {
             for sql in [
                 "UPDATE categories SET name = ?2 WHERE name = ?1",
-                "UPDATE rules SET category = ?2 WHERE category = ?1",
                 "UPDATE txns SET category = ?2 WHERE category = ?1",
             ] {
                 self.0.execute(sql, params![old, new]).map_err(db)?;
             }
-            Ok(())
+            self.rewrite_rules(&mut |category, _| {
+                if category == old {
+                    *category = new.to_string();
+                }
+            })
         })
     }
 
@@ -714,17 +738,21 @@ impl Store {
     pub fn delete_category(&self, name: &str) -> Res<usize> {
         self.atomic(|| {
             let n = self
-                .0
-                .execute("UPDATE rules SET category = '' WHERE category = ?1", [name])
-                .map_err(db)?;
+                .categories()
+                .map_err(db)?
+                .into_iter()
+                .find(|c| c.0 == name)
+                .map_or(0, |c| c.1);
+            self.rewrite_rules(&mut |category, _| {
+                if category == name {
+                    category.clear();
+                }
+            })?;
             self.0
                 .execute(
-                    "DELETE FROM rules WHERE category = '' AND id NOT IN (SELECT rule_id FROM rule_tags)",
-                    [],
+                    "UPDATE txns SET category = NULL WHERE category = ?1",
+                    [name],
                 )
-                .map_err(db)?;
-            self.0
-                .execute("UPDATE txns SET category = NULL WHERE category = ?1", [name])
                 .map_err(db)?;
             self.0
                 .execute("DELETE FROM categories WHERE name = ?1", [name])
@@ -920,21 +948,24 @@ impl Store {
             return Ok(());
         }
         self.atomic(|| {
-            for (table, col) in [
-                ("txn_tags", "tag"),
-                ("rule_tags", "tag"),
-                ("tag_colors", "tag"),
-            ] {
+            for table in ["txn_tags", "tag_colors"] {
                 self.0
                     .execute(
-                        &format!("UPDATE OR IGNORE {table} SET {col} = ?2 WHERE {col} = ?1"),
+                        &format!("UPDATE OR IGNORE {table} SET tag = ?2 WHERE tag = ?1"),
                         params![old, new],
                     )
                     .map_err(db)?;
                 self.0
-                    .execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), [old])
+                    .execute(&format!("DELETE FROM {table} WHERE tag = ?1"), [old])
                     .map_err(db)?;
             }
+            self.rewrite_rules(&mut |_, tags| {
+                for t in tags.iter_mut().filter(|t| *t == old) {
+                    t.clone_from(&new);
+                }
+                tags.sort();
+                tags.dedup();
+            })?;
             self.ensure_color(&new).map_err(db)
         })
     }
@@ -942,7 +973,8 @@ impl Store {
     /// The tag leaves every row, every rule and the color list.
     pub fn delete_tag(&self, tag: &str) -> Res<()> {
         self.atomic(|| {
-            for table in ["txn_tags", "rule_tags", "tag_colors"] {
+            self.rewrite_rules(&mut |_, tags| tags.retain(|t| t != tag))?;
+            for table in ["txn_tags", "tag_colors"] {
                 self.0
                     .execute(&format!("DELETE FROM {table} WHERE tag = ?1"), [tag])
                     .map_err(db)?;
@@ -1019,12 +1051,9 @@ mod tests {
     fn a_new_store_has_built_in_patterns_and_rules() {
         let s = store();
         let swiggy = s.find_pattern("swiggy").unwrap().unwrap();
-        assert!(
-            s.rules()
-                .unwrap()
-                .iter()
-                .any(|r| r.patterns == [swiggy] && r.category == "Food" && r.builtin)
-        );
+        assert!(s.rules().unwrap().iter().any(|r| r.patterns == [swiggy]
+            && rules::gives(&r.steps).categories == ["Food"]
+            && r.builtin));
         assert_eq!(cats(&s), [Some("Food".into()), Some("Food".into()), None]);
     }
 
@@ -1053,12 +1082,21 @@ mod tests {
     fn a_rule_needs_a_pattern_and_something_to_give() {
         let s = store();
         let id = s.add_pattern("My Shop", &["MYSHOP".into()]).unwrap();
-        assert!(s.add_rule(&[id], "", "", &[]).is_err());
-        assert!(s.add_rule(&[9999], "", "Fun", &[]).is_err());
-        assert!(s.add_rule(&[id], "-tag:x", "Fun", &[]).is_err());
-        assert!(s.add_rule(&[id], "", "", &["  ".into()]).is_err());
-        s.add_rule(&[id], "", "Fun", &["gift".into(), "gift".into()])
-            .unwrap();
+        assert!(s.add_rule(&[id], &Step::simple("", "", &[])).is_err());
+        assert!(s.add_rule(&[9999], &Step::simple("", "Fun", &[])).is_err());
+        assert!(
+            s.add_rule(&[id], &Step::simple("-tag:x", "Fun", &[]))
+                .is_err()
+        );
+        assert!(
+            s.add_rule(&[id], &Step::simple("", "", &["  ".into()]))
+                .is_err()
+        );
+        s.add_rule(
+            &[id],
+            &Step::simple("", "Fun", &["gift".into(), "gift".into()]),
+        )
+        .unwrap();
         assert_eq!(cats(&s)[2].as_deref(), Some("Fun"));
         assert_eq!(s.stored_rows().unwrap()[2].tags, ["gift"]);
         assert!(s.categories().unwrap().iter().any(|c| c.0 == "Fun"));
@@ -1069,7 +1107,10 @@ mod tests {
         let s = store();
         let swiggy = s.find_pattern("Swiggy").unwrap().unwrap();
         let big = s
-            .add_rule(&[swiggy], "-amt:>500", "Treats", &["big".into()])
+            .add_rule(
+                &[swiggy],
+                &Step::simple("-amt:>500", "Treats", &["big".into()]),
+            )
             .unwrap();
         // The user's rule runs before the built-in one.
         assert_eq!(cats(&s)[..2], [Some("Treats".into()), Some("Food".into())]);
@@ -1077,8 +1118,8 @@ mod tests {
         assert_eq!(cats(&s)[0].as_deref(), Some("Food"));
         assert!(s.stored_rows().unwrap()[0].tags.is_empty());
         // Move: two user rules swap, and the first one now wins.
-        let a = s.add_rule(&[swiggy], "", "A", &[]).unwrap();
-        let b = s.add_rule(&[swiggy], "", "B", &[]).unwrap();
+        let a = s.add_rule(&[swiggy], &Step::simple("", "A", &[])).unwrap();
+        let b = s.add_rule(&[swiggy], &Step::simple("", "B", &[])).unwrap();
         assert_eq!(cats(&s)[0].as_deref(), Some("A"));
         s.move_rule(b, true).unwrap();
         assert_eq!(cats(&s)[0].as_deref(), Some("B"));
@@ -1104,7 +1145,8 @@ mod tests {
         );
         // A new rule changes the other row, and leaves the edited one alone.
         let swiggy = s.find_pattern("Swiggy").unwrap().unwrap();
-        s.add_rule(&[swiggy], "", "Meals", &["eat".into()]).unwrap();
+        s.add_rule(&[swiggy], &Step::simple("", "Meals", &["eat".into()]))
+            .unwrap();
         let rows = s.stored_rows().unwrap();
         assert_eq!(rows[0].category.as_deref(), Some("Gifts"));
         assert_eq!(rows[1].category.as_deref(), Some("Meals"));
@@ -1146,9 +1188,10 @@ mod tests {
         let a = s.add_pattern("Cafe", &["CAFEX".into()]).unwrap();
         let b = s.add_pattern("Bar", &["BARX".into()]).unwrap();
         let c = s.add_pattern("Pub", &["PUBX".into()]).unwrap();
-        s.add_rule(&[a], "", "Out", &[]).unwrap();
-        s.add_rule(&[b], "", "Out", &[]).unwrap();
-        s.add_rule(&[b, c], "", "", &["night".into()]).unwrap();
+        s.add_rule(&[a], &Step::simple("", "Out", &[])).unwrap();
+        s.add_rule(&[b], &Step::simple("", "Out", &[])).unwrap();
+        s.add_rule(&[b, c], &Step::simple("", "", &["night".into()]))
+            .unwrap();
         assert!(s.combine_patterns(&[a], "Cafe").is_err());
         assert_eq!(s.combine_patterns(&[a, b], "Drinks").unwrap(), a);
         let p = s.patterns().unwrap();
@@ -1189,7 +1232,11 @@ mod tests {
         let n = s.delete_category("Eating").unwrap();
         assert!(n >= 1);
         assert_eq!(cats(&s), [None, None, None]);
-        assert!(!s.rules().unwrap().iter().any(|r| r.category == "Eating"));
+        assert!(!s.rules().unwrap().iter().any(|r| {
+            rules::gives(&r.steps)
+                .categories
+                .contains(&"Eating".to_string())
+        }));
         assert!(!s.categories().unwrap().iter().any(|c| c.0 == "Eating"));
     }
 
@@ -1216,7 +1263,9 @@ mod tests {
     fn tags_rename_merge_and_delete() {
         let s = store();
         let swiggy = s.find_pattern("Swiggy").unwrap().unwrap();
-        let r = s.add_rule(&[swiggy], "", "", &["a".into()]).unwrap();
+        let r = s
+            .add_rule(&[swiggy], &Step::simple("", "", &["a".into()]))
+            .unwrap();
         s.set_tag_rules("b", &[r]).unwrap();
         assert_eq!(s.stored_rows().unwrap()[0].tags, ["a", "b"]);
         s.rename_tag("a", "b").unwrap();
@@ -1228,7 +1277,7 @@ mod tests {
             s.rules()
                 .unwrap()
                 .iter()
-                .all(|x| x.id != r || x.tags.is_empty())
+                .all(|x| x.id != r || rules::gives(&x.steps).tags.is_empty())
         );
     }
 

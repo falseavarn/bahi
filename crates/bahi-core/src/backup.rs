@@ -11,7 +11,14 @@
 //! regex, with a category and tags. A restore still reads that, and turns each into a pattern and
 //! a rule.
 
-use crate::{Statement, Txn, bank::Bank, patterns::Pattern, rules::Rule, store::Store, tags};
+use crate::{
+    Statement, Txn,
+    bank::Bank,
+    patterns::Pattern,
+    rules::{self, Rule, Step},
+    store::Store,
+    tags,
+};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -102,12 +109,26 @@ pub struct RuleData {
     /// The labels of the patterns. An earlier file wrote one label as `pattern`.
     #[serde(alias = "pattern", deserialize_with = "one_or_many")]
     pub patterns: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub filter: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub category: String,
+    /// The flow of boxes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    pub steps: Vec<Step>,
+    /// An earlier file wrote one condition, category and tags in place of `steps`.
+    #[serde(default, skip_serializing)]
+    filter: String,
+    #[serde(default, skip_serializing)]
+    category: String,
+    #[serde(default, skip_serializing)]
+    tags: Vec<String>,
+}
+
+impl RuleData {
+    fn flow(&self) -> Vec<Step> {
+        if self.steps.is_empty() {
+            Step::simple(&self.filter, &self.category, &self.tags)
+        } else {
+            self.steps.clone()
+        }
+    }
 }
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -162,9 +183,10 @@ pub fn groups_and_rules(patterns: &[Pattern], rules: &[Rule]) -> (Vec<GroupData>
                 .collect();
             (!labels.is_empty()).then(|| RuleData {
                 patterns: labels,
-                filter: r.filter.clone(),
-                category: r.category.clone(),
-                tags: r.tags.clone(),
+                steps: r.steps.clone(),
+                filter: String::new(),
+                category: String::new(),
+                tags: vec![],
             })
         })
         .collect();
@@ -209,6 +231,26 @@ impl Backup {
         }
         Ok(b)
     }
+}
+
+/// Every condition can be read and every tag is a tag.
+fn check_flow(steps: &[Step], bad_tag: &dyn Fn(&str) -> String) -> Result<(), String> {
+    for s in steps {
+        match s {
+            Step::Add { tags: list, .. } => {
+                for t in list {
+                    tags::normalize(t).ok_or_else(|| bad_tag(t))?;
+                }
+            }
+            Step::If { when, yes, no } => {
+                crate::filter::RuleFilter::parse(when)
+                    .map_err(|m| format!("bad rule condition \"{when}\": {m}"))?;
+                check_flow(yes, bad_tag)?;
+                check_flow(no, bad_tag)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -312,11 +354,6 @@ impl Store {
             }
         }
         for r in rules {
-            crate::filter::RuleFilter::parse(&r.filter)
-                .map_err(|m| format!("bad rule filter \"{}\": {m}", r.filter))?;
-            for t in &r.tags {
-                tags::normalize(t).ok_or_else(|| bad_tag(t))?;
-            }
             for label in &r.patterns {
                 let key = label.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !labels.contains(&key.to_lowercase()) {
@@ -325,7 +362,9 @@ impl Store {
                     ));
                 }
             }
-            if r.category.trim().is_empty() && r.tags.is_empty() {
+            check_flow(&r.flow(), &bad_tag)?;
+            let given = rules::gives(&r.flow());
+            if given.categories.is_empty() && given.tags.is_empty() {
                 return Err(format!(
                     "the rule for \"{}\" has no category and no tags",
                     r.patterns.join(" or ")
@@ -384,18 +423,20 @@ impl Store {
                         format!("a rule in the backup needs the pattern \"{label}\"")
                     })?);
                 }
-                let mut want: Vec<String> =
-                    r.tags.iter().filter_map(|t| tags::normalize(t)).collect();
-                want.sort();
-                want.dedup();
-                let exists = s.rules().map_err(e)?.into_iter().any(|x| {
-                    x.patterns == patterns
-                        && x.filter == r.filter.trim()
-                        && x.category == r.category.trim()
-                        && x.tags == want
+                let mut want = r.flow();
+                rules::edit_adds(&mut want, &mut |category, tags| {
+                    *category = category.trim().to_string();
+                    *tags = tags.iter().filter_map(|t| tags::normalize(t)).collect();
+                    tags.sort();
+                    tags.dedup();
                 });
+                let exists = s
+                    .rules()
+                    .map_err(e)?
+                    .into_iter()
+                    .any(|x| x.patterns == patterns && x.steps == want);
                 if !exists {
-                    s.add_rule(&patterns, &r.filter, &r.category, &want)?;
+                    s.add_rule(&patterns, &want)?;
                     out.rules_added += 1;
                 }
             }
@@ -504,11 +545,12 @@ mod tests {
         let id = s.accounts().unwrap()[0].id;
         s.set_label(id, "Salary").unwrap();
         let mine = s.add_pattern("Mine", &["MINE\\d+".to_string()]).unwrap();
-        s.add_rule(&[mine], "-amt:>100", "Fun", &[]).unwrap();
+        s.add_rule(&[mine], &Step::simple("-amt:>100", "Fun", &[]))
+            .unwrap();
         let lunch = s
             .add_pattern("Lunch", &["LUNCHSPOT".to_string(), "LUNCH2".to_string()])
             .unwrap();
-        s.add_rule(&[lunch], "", "", &["Team Lunch".to_string()])
+        s.add_rule(&[lunch], &Step::simple("", "", &["Team Lunch".to_string()]))
             .unwrap();
         s.set_tag_color("Team Lunch", "#f4623a").unwrap();
         let ids = s.txns_with_ids(id).unwrap();

@@ -49,9 +49,9 @@ Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-n
 
 ## Categories, patterns, rules, tags (CRUD)
 
-UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `rule_tags`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The rule dialog shows the matching rows before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens the rule dialog with a pattern and tags from the chosen rows.
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The rule dialog shows the matching rows before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens the rule dialog with a pattern and tags from the chosen rows.
 
-The rule dialog keeps a new pattern, category and tag in the form and saves them with the rule. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
+The rule dialog edits a flow of boxes (`rules::Step`). It keeps a new pattern, category and tag in the form and saves them with the rule. `rules::Sorter` runs each flow from top to bottom. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
 
 ## Files on disk
 

@@ -372,3 +372,10 @@ Rejected: drag and drop (harder to use with a keyboard).
 
 Reason: a typed category or tag was stored at once, also when the user closed the dialog.
 Decision: the pickers only fill the form. The new pattern, category, tags and rule are saved in one step (`Store::atomic`).
+
+## 2026-12-13: A rule is a flow of boxes
+
+Reason: the founder wants rules like a pipeline, with filters that branch and boxes that add attributes, in the manner of visual scripting. A box can give only tags.
+Decision: `rules::Step` is `Add` (category, tags) or `If` (condition, `yes`, `no`). Boxes run top to bottom. The first category that a row gets stays, and all tags add up. The editor is a tree that the app lays out, with a row count on each box. Each rule keeps its own flow and its place in the list. `rules.steps` holds the flow as TOML and replaces `filter`, `category` and `rule_tags`. `Store::open` converts an older table. A backup still reads the old rule keys.
+Rejected: a free node canvas and one flow for all rules (the founder chose the tree and one flow for each rule). JSON for the flow (it needs a new dependency).
+Replaces: "A rule takes a list of patterns" for the `filter` and `category` columns.

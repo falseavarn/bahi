@@ -1,6 +1,7 @@
 //! SQLite store. Amounts are integer paise. Dates are ISO text.
 
 use crate::recurring;
+use crate::rules::{self, Step};
 use crate::{Statement, Txn, bank::Bank};
 use chrono::NaiveDate;
 use rusqlite::{Connection, params};
@@ -76,22 +77,16 @@ CREATE TABLE IF NOT EXISTS patterns (
     group_id INTEGER NOT NULL REFERENCES pattern_groups(id) ON DELETE CASCADE,
     regex    TEXT NOT NULL
 );
--- A rule needs a pattern. `filter` is optional search text (amount, type, narration, date).
--- It gives a category ('' for none) and tags to the rows it picks. Rules run in the order
--- builtin, pos, id. The first rule with a category gives the category. Every rule adds tags.
+-- A rule takes the rows of its patterns through a flow of boxes. Rules run in the order
+-- builtin, pos, id. The first category a row gets stays. Every tag is added.
 CREATE TABLE IF NOT EXISTS rules (
     id       INTEGER PRIMARY KEY,
     pos      INTEGER NOT NULL,
     -- A JSON array of pattern ids, like [3,7]. A row needs one of them.
     patterns TEXT NOT NULL,
-    filter   TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT '',
+    -- The flow of boxes, as TOML (`rules::Step`).
+    steps    TEXT NOT NULL,
     builtin  INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS rule_tags (
-    rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
-    tag     TEXT NOT NULL,
-    PRIMARY KEY (rule_id, tag)
 );
 CREATE TABLE IF NOT EXISTS tag_colors (
     tag   TEXT PRIMARY KEY,
@@ -158,7 +153,7 @@ impl Store {
         if version >= SCHEMA_VERSION {
             // Tables added later within one version.
             store.0.execute_batch(SCHEMA)?;
-            store.widen_rule_patterns()?;
+            store.rules_to_flows()?;
             return Ok(store);
         }
         if old > 0 {
@@ -170,44 +165,66 @@ impl Store {
         let tx = store.0.unchecked_transaction()?;
         store.0.execute_batch(SCHEMA)?;
         store.insert_builtins()?;
-        store.0.execute_batch(&format!(
-            "INSERT OR IGNORE INTO categories (name) SELECT DISTINCT category FROM rules WHERE category <> '';
-             PRAGMA user_version = {SCHEMA_VERSION};"
-        ))?;
+        store
+            .0
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(store)
     }
 
-    /// A rule took one pattern, in `group_id`. Now it takes a list, in `patterns`. SQLite cannot
-    /// change that column in place, so the table is copied. The rules and their tags stay.
-    fn widen_rule_patterns(&self) -> Result<()> {
-        let old: i64 = self.0.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('rules') WHERE name = 'group_id'",
-            [],
-            |r| r.get(0),
-        )?;
-        if old == 0 {
+    /// An earlier rule had one condition, one category and its tags in `rule_tags`, and at first
+    /// one pattern in `group_id`. Now it has a list of patterns and a flow of boxes. SQLite
+    /// cannot change those columns in place, so the table is copied.
+    fn rules_to_flows(&self) -> Result<()> {
+        let has = |column: &str| -> Result<bool> {
+            self.0.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('rules') WHERE name = ?1",
+                [column],
+                |r| r.get(0),
+            )
+        };
+        if !has("filter")? {
             return Ok(());
         }
-        // Off, or the drop of the old table would take the tags of every rule with it.
-        self.0.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let patterns = if has("group_id")? {
+            "json_array(group_id)"
+        } else {
+            "patterns"
+        };
         let tx = self.0.unchecked_transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE rules_wide (
-                 id       INTEGER PRIMARY KEY,
-                 pos      INTEGER NOT NULL,
-                 patterns TEXT NOT NULL,
-                 filter   TEXT NOT NULL DEFAULT '',
-                 category TEXT NOT NULL DEFAULT '',
-                 builtin  INTEGER NOT NULL DEFAULT 0
-             );
-             INSERT INTO rules_wide
-                 SELECT id, pos, json_array(group_id), filter, category, builtin FROM rules;
-             DROP TABLE rules;
-             ALTER TABLE rules_wide RENAME TO rules;",
-        )?;
-        tx.commit()?;
-        self.0.execute_batch("PRAGMA foreign_keys = ON;")
+        let mut old = Vec::new();
+        {
+            let mut q = tx.prepare(&format!(
+                "SELECT id, pos, {patterns}, filter, category, builtin FROM rules"
+            ))?;
+            let mut tags =
+                tx.prepare("SELECT tag FROM rule_tags WHERE rule_id = ?1 ORDER BY tag")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let tags = tags
+                    .query_map([id], |t| t.get(0))?
+                    .collect::<Result<Vec<String>>>()?;
+                let steps = Step::simple(&r.get::<_, String>(3)?, &r.get::<_, String>(4)?, &tags);
+                old.push((
+                    id,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    rules::to_text(&steps),
+                    r.get::<_, i64>(5)?,
+                ));
+            }
+        }
+        // `rule_tags` goes first, so dropping `rules` has nothing to cascade into.
+        tx.execute_batch("DROP TABLE rule_tags; DROP TABLE rules;")?;
+        tx.execute_batch(SCHEMA)?;
+        for r in old {
+            tx.execute(
+                "INSERT INTO rules (id, pos, patterns, steps, builtin) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![r.0, r.1, r.2, r.3, r.4],
+            )?;
+        }
+        tx.commit()
     }
 
     /// Add a statement. The account is made on first use. Rows already stored are skipped.
@@ -791,35 +808,44 @@ mod tests {
     }
 
     #[test]
-    fn a_rules_table_with_one_pattern_gets_the_list_and_keeps_rules_and_tags() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.execute_batch(&format!(
-            "DROP TABLE rules;
-             CREATE TABLE rules (
-                 id INTEGER PRIMARY KEY, pos INTEGER NOT NULL,
-                 group_id INTEGER NOT NULL REFERENCES pattern_groups(id) ON DELETE CASCADE,
-                 filter TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
-                 builtin INTEGER NOT NULL DEFAULT 0
-             );
-             INSERT INTO pattern_groups (id, label) VALUES (4, 'Cafe');
-             INSERT INTO rules (id, pos, group_id, category) VALUES (9, 0, 4, 'Food');
-             INSERT INTO rule_tags (rule_id, tag) VALUES (9, 'treat');
-             PRAGMA user_version = {SCHEMA_VERSION};"
-        ))
-        .unwrap();
-        let store = Store::init(conn).unwrap();
-        let rules = store.rules().unwrap();
-        assert_eq!((rules[0].id, &rules[0].patterns), (9, &vec![4]));
-        assert_eq!(rules[0].tags, ["treat"]);
-        // The tags still go with their rule.
-        store.delete_rule(9).unwrap();
-        let left: i64 = store
-            .0
-            .query_row("SELECT COUNT(*) FROM rule_tags", [], |r| r.get(0))
+    fn earlier_rules_tables_become_flows_and_keep_their_tags() {
+        for (column, value) in [
+            (
+                "group_id INTEGER NOT NULL REFERENCES pattern_groups(id) ON DELETE CASCADE",
+                "4",
+            ),
+            ("patterns TEXT NOT NULL", "'[4]'"),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let name = column.split(' ').next().unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE rules;
+                 CREATE TABLE rules (
+                     id INTEGER PRIMARY KEY, pos INTEGER NOT NULL, {column},
+                     filter TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+                     builtin INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE rule_tags (
+                     rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+                     tag TEXT NOT NULL, PRIMARY KEY (rule_id, tag)
+                 );
+                 INSERT INTO pattern_groups (id, label) VALUES (4, 'Cafe');
+                 INSERT INTO rules (id, pos, {name}, filter, category) VALUES (9, 0, {value}, '-amt:>5', 'Food');
+                 INSERT INTO rule_tags (rule_id, tag) VALUES (9, 'treat');
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
             .unwrap();
-        assert_eq!(left, 0);
+            let store = Store::init(conn).unwrap();
+            let rules = store.rules().unwrap();
+            assert_eq!((rules[0].id, &rules[0].patterns), (9, &vec![4]));
+            assert_eq!(
+                rules[0].steps,
+                Step::simple("-amt:>5", "Food", &["treat".into()])
+            );
+            store.delete_rule(9).unwrap();
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Rules and the sorter. A rule picks rows by one or more patterns (merchants) and an optional filter
-//! (amount, debit or credit, narration, date), and gives them a category and tags.
+//! Rules and the sorter. A rule takes the rows of its patterns (merchants) through a flow of
+//! steps. A step adds a category and tags, or branches on a condition (amount, debit or credit,
+//! narration, date) into a "yes" and a "no" flow. The steps of a flow run top to bottom.
 //!
-//! A row goes through every rule, in the order of the list. The first matching rule that has a
-//! category gives the category. Every matching rule adds its tags.
+//! A row goes through every rule, in the order of the list. The first category a row gets stays.
+//! Every tag it gets is added.
 
 use crate::{
     Txn,
@@ -10,6 +11,129 @@ use crate::{
     patterns::{self, Pattern},
 };
 use regex::RegexSet;
+use serde::{Deserialize, Serialize};
+
+/// One box of a rule's flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Step {
+    /// Give a category ('' for none) and tags.
+    Add {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        category: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+    },
+    /// Rows that fit `when`, like `-amt:>500 -type:debit`, take `yes`. The others take `no`.
+    If {
+        when: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        yes: Vec<Step>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        no: Vec<Step>,
+    },
+}
+
+impl Step {
+    /// The flow of a plain rule: one condition (or none), one result.
+    pub fn simple(when: &str, category: &str, tags: &[String]) -> Vec<Step> {
+        let add = Step::Add {
+            category: category.into(),
+            tags: tags.to_vec(),
+        };
+        match when.trim() {
+            "" => vec![add],
+            when => vec![Step::If {
+                when: when.into(),
+                yes: vec![add],
+                no: vec![],
+            }],
+        }
+    }
+}
+
+/// Every category and tag some box of the flow gives, and every condition. Each once, in the
+/// order of the boxes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Gives {
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    pub conditions: Vec<String>,
+}
+
+pub fn gives(steps: &[Step]) -> Gives {
+    fn walk(steps: &[Step], out: &mut Gives) {
+        let put = |list: &mut Vec<String>, v: &String| {
+            if !v.is_empty() && !list.contains(v) {
+                list.push(v.clone());
+            }
+        };
+        for s in steps {
+            match s {
+                Step::Add { category, tags } => {
+                    put(&mut out.categories, category);
+                    tags.iter().for_each(|t| put(&mut out.tags, t));
+                }
+                Step::If { when, yes, no } => {
+                    put(&mut out.conditions, when);
+                    walk(yes, out);
+                    walk(no, out);
+                }
+            }
+        }
+    }
+    let mut out = Gives::default();
+    walk(steps, &mut out);
+    out
+}
+
+/// Change every box that gives something, then drop the boxes that give nothing.
+pub fn edit_adds(steps: &mut Vec<Step>, f: &mut impl FnMut(&mut String, &mut Vec<String>)) {
+    for s in steps.iter_mut() {
+        match s {
+            Step::Add { category, tags } => f(category, tags),
+            Step::If { yes, no, .. } => {
+                edit_adds(yes, f);
+                edit_adds(no, f);
+            }
+        }
+    }
+    prune(steps);
+}
+
+/// Drop the boxes that give nothing: an empty result, or a branch with nothing on either side.
+pub fn prune(steps: &mut Vec<Step>) {
+    for s in steps.iter_mut() {
+        if let Step::If { yes, no, .. } = s {
+            prune(yes);
+            prune(no);
+        }
+    }
+    steps.retain(|s| match s {
+        Step::Add { category, tags } => !category.is_empty() || !tags.is_empty(),
+        Step::If { yes, no, .. } => !yes.is_empty() || !no.is_empty(),
+    });
+}
+
+#[derive(Serialize, Deserialize)]
+struct Flow {
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+
+/// The flow as the store keeps it.
+pub fn to_text(steps: &[Step]) -> String {
+    toml::to_string(&Flow {
+        steps: steps.to_vec(),
+    })
+    .expect("a flow is plain data")
+}
+
+pub fn from_text(text: &str) -> Result<Vec<Step>, String> {
+    toml::from_str::<Flow>(text)
+        .map(|f| f.steps)
+        .map_err(|e| format!("a rule cannot be read: {e}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -17,11 +141,8 @@ pub struct Rule {
     pub id: i64,
     /// The ids of the patterns the rule takes. A row needs one of them.
     pub patterns: Vec<i64>,
-    /// Optional filter text, like `-amt:>500 -type:debit`. Empty passes every row of the pattern.
-    pub filter: String,
-    /// Empty for a rule that only adds tags.
-    pub category: String,
-    pub tags: Vec<String>,
+    /// The flow a row of those patterns goes through.
+    pub steps: Vec<Step>,
     /// Came with the app. Changing it makes it the user's.
     pub builtin: bool,
 }
@@ -42,9 +163,7 @@ pub fn builtin() -> (Vec<Pattern>, Vec<Rule>) {
         rules.push(Rule {
             id,
             patterns: vec![id],
-            filter: String::new(),
-            category: s.category,
-            tags: vec![],
+            steps: Step::simple("", &s.category, &[]),
             builtin: true,
         });
     }
@@ -62,9 +181,54 @@ pub struct Sorted {
 }
 
 struct Compiled {
-    rule: Rule,
     groups: Vec<usize>,
-    filter: RuleFilter,
+    steps: Vec<Node>,
+}
+
+/// A step with its condition parsed.
+enum Node {
+    Add {
+        category: String,
+        tags: Vec<String>,
+    },
+    If {
+        when: RuleFilter,
+        yes: Vec<Node>,
+        no: Vec<Node>,
+    },
+}
+
+fn compile(steps: &[Step]) -> Result<Vec<Node>, String> {
+    steps
+        .iter()
+        .map(|s| {
+            Ok(match s {
+                Step::Add { category, tags } => Node::Add {
+                    category: category.clone(),
+                    tags: tags.clone(),
+                },
+                Step::If { when, yes, no } => Node::If {
+                    when: RuleFilter::parse(when)?,
+                    yes: compile(yes)?,
+                    no: compile(no)?,
+                },
+            })
+        })
+        .collect()
+}
+
+fn run(steps: &[Node], t: &Txn, out: &mut Sorted) {
+    for s in steps {
+        match s {
+            Node::Add { category, tags } => {
+                if out.category.is_none() && !category.is_empty() {
+                    out.category = Some(category.clone());
+                }
+                out.tags.extend(tags.iter().cloned());
+            }
+            Node::If { when, yes, no } => run(if when.matches(t) { yes } else { no }, t, out),
+        }
+    }
 }
 
 pub struct Sorter {
@@ -92,11 +256,9 @@ impl Sorter {
             if at.is_empty() {
                 continue;
             }
-            let filter = RuleFilter::parse(&r.filter)?;
             compiled.push(Compiled {
-                rule: r.clone(),
                 groups: at,
-                filter,
+                steps: compile(&r.steps)?,
             });
         }
         Ok(Sorter {
@@ -131,13 +293,9 @@ impl Sorter {
             ..Sorted::default()
         };
         for c in &self.rules {
-            if !c.groups.iter().any(|&g| hit[g]) || !c.filter.matches(t) {
-                continue;
+            if c.groups.iter().any(|&g| hit[g]) {
+                run(&c.steps, t, &mut out);
             }
-            if out.category.is_none() && !c.rule.category.is_empty() {
-                out.category = Some(c.rule.category.clone());
-            }
-            out.tags.extend(c.rule.tags.iter().cloned());
         }
         out.tags.sort();
         out.tags.dedup();
@@ -195,9 +353,11 @@ mod tests {
         Rule {
             id,
             patterns: vec![pattern],
-            filter: filter.into(),
-            category: category.into(),
-            tags: tags.iter().map(|t| t.to_string()).collect(),
+            steps: Step::simple(
+                filter,
+                category,
+                &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+            ),
             builtin: false,
         }
     }
@@ -249,6 +409,40 @@ mod tests {
             s.sort(&txn("a MOM BANK b", -1)).category.as_deref(),
             Some("Family")
         );
+    }
+
+    #[test]
+    fn a_flow_branches_and_runs_on_after_the_branch() {
+        let add = |category: &str, tag: &str| Step::Add {
+            category: category.into(),
+            tags: vec![tag.to_string()],
+        };
+        let steps = vec![
+            Step::If {
+                when: "-amt:>500".into(),
+                yes: vec![
+                    add("Treats", "big"),
+                    Step::If {
+                        when: "-type:credit".into(),
+                        yes: vec![add("", "back")],
+                        no: vec![],
+                    },
+                ],
+                no: vec![add("Food", "small")],
+            },
+            add("Other", "seen"),
+        ];
+        let mut r = rule(1, 1, "", "x", &[]);
+        r.steps = steps.clone();
+        let s = Sorter::new(&[group(1, "Cafe", "CAFEX")], &[r]).unwrap();
+        let out = |amount| {
+            let x = s.sort(&txn("CAFEX", amount));
+            (x.category.unwrap(), x.tags.join(" "))
+        };
+        assert_eq!(out(-90_000), ("Treats".into(), "big seen".into()));
+        assert_eq!(out(90_000), ("Treats".into(), "back big seen".into()));
+        assert_eq!(out(-100), ("Food".into(), "seen small".into()));
+        assert_eq!(from_text(&to_text(&steps)).unwrap(), steps);
     }
 
     #[test]
