@@ -26,13 +26,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-deb --locked
+      - run: cargo install cargo-deb cargo-generate-rpm --locked
       - run: cargo build --release --locked -p bahi-ui
       - name: Package
         run: |
           VERSION=$(cargo pkgid -p bahi-ui | sed 's/.*[#@]//')
           mkdir -p dist stage/bahi-$VERSION
           cargo deb -p bahi-ui --no-build -o dist/bahi-$VERSION-linux-amd64.deb
+          cargo generate-rpm -p crates/bahi-ui -o dist/bahi-$VERSION-linux-x86_64.rpm
           cp target/release/bahi LICENSE stage/bahi-$VERSION/
           cp packaging/linux/* crates/bahi-ui/assets/icons/bahi-256.png stage/bahi-$VERSION/
           tar -C stage -czf dist/bahi-$VERSION-linux-x86_64.tar.gz bahi-$VERSION
@@ -62,6 +63,8 @@ jobs:
 
   release:
     needs: [linux, windows]
+    # A run by hand builds and keeps the files, and makes no release.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

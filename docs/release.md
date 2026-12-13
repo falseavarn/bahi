@@ -11,10 +11,10 @@ The first start of 0.1 moves the old folder (`<data dir>/bahi`) to the new place
 
 ## Build files
 
-* Linux: a `.deb` (`cargo deb`) and a `.tar.gz` with the binary, the desktop file and the icon.
-* Linux RPM (Fedora): `cargo build --release -p bahi-ui`, then `cargo generate-rpm -p crates/bahi-ui`. The file is in `target/generate-rpm/`. The workflow does not build it.
+* Linux: a `.deb` (`cargo deb`), an `.rpm` (`cargo generate-rpm`) and a `.tar.gz` with the binary, the desktop file and the icon.
+* To make an RPM on your computer: `cargo build --release -p bahi-ui`, then `cargo generate-rpm -p crates/bahi-ui`. The file is in `target/generate-rpm/`. It needs the glibc version of your computer or a newer one.
 * Windows: a portable `.zip` and a per-user installer made with Inno Setup (`packaging/windows/bahi.iss`).
-* A tag `vX.Y.Z` starts `.github/workflows/release.yml`. It tests, builds on Ubuntu 22.04 and Windows, and makes a draft GitHub release with a `SHA256SUMS.txt` file.
+* A tag `vX.Y.Z` starts `.github/workflows/release.yml`. It tests, builds on Ubuntu 22.04 and Windows, and makes a draft GitHub release with a `SHA256SUMS.txt` file. A run by hand builds the files and makes no release.
 
 ## How to release
 
