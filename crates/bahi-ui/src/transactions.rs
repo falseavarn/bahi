@@ -50,6 +50,8 @@ pub struct State {
     /// Rows ticked for a bulk action, by row id. Only used in Edit mode.
     picked: HashSet<i64>,
     bulk: Bulk,
+    /// "Run rules" was pressed once on rows edited by hand, and waits for a second press.
+    confirm_run: bool,
     /// A bulk Apply is saving. Its fields clear when the save succeeds.
     bulk_saving: bool,
     /// Inline edits not saved yet: the wanted value of a row's category, and of its hand tags.
@@ -94,11 +96,6 @@ impl State {
     pub fn tick_for_test(&mut self, ids: &[i64]) {
         self.editing = true;
         self.picked.extend(ids);
-    }
-
-    /// The save now running came from the Apply button.
-    pub fn applying(&self) -> bool {
-        self.bulk_saving
     }
 
     /// Untick all rows, after a popup saved what they were ticked for.
@@ -172,7 +169,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         s.saved(false); // nothing differs: just drop the staged values
         return;
     }
-    app.save_edits(ctx, edits);
+    app.save_edits(edits, "");
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -524,7 +521,7 @@ fn inspector(app: &mut App, ui: &mut egui::Ui, i: usize) {
         app.patterns.start_rule(&app.data, &[id]);
     }
     if reset {
-        app.save_edits(&ui.ctx().clone(), vec![Edit::Reset(id)]);
+        app.save_edits(vec![Edit::Reset(id)], "Rules ran on the row");
     }
     if edit_tags {
         app.transactions.editing = true;
@@ -700,17 +697,43 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
         .is_some_and(|t| t.elapsed() < SAVED_SHOWN);
     ui.add_space(4.0);
     let mut flush = false;
+    let mut run = false;
+    let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
+    let by_hand = app
+        .data
+        .txs
+        .iter()
+        .filter(|t| t.edited && app.transactions.picked.contains(&t.id))
+        .count();
+    let confirm = app.transactions.confirm_run && by_hand > 0;
+    let idle = !app.queue.busy();
     egui::Sides::new().height(24.0).show(
         ui,
         |ui| {
             ui.label(
                 RichText::new(format!("{}  Editing", icon::PENCIL_SIMPLE)).color(theme::EMBER),
             );
-            ui.label(theme::muted(
-                "Change a category or tags in the table. It saves when you pause.",
-            ));
+            ui.label(theme::muted("Changes save when you pause."));
         },
         |ui| {
+            let n = ids.len();
+            let label = match (confirm, n) {
+                (true, _) => format!(
+                    "Drop hand edits of {by_hand} {}?",
+                    if by_hand == 1 { "row" } else { "rows" }
+                ),
+                (false, 0) => "Run rules".to_string(),
+                (false, 1) => "Run rules on 1 row".to_string(),
+                (false, n) => format!("Run rules on {n} rows"),
+            };
+            run = ui
+                .add_enabled(idle, fastframe_ui::Button::new(label).small())
+                .on_hover_text(if n == 0 {
+                    "Sort all rows again. Rows you edited by hand stay as they are."
+                } else {
+                    "Give the ticked rows the category and tags of the rules"
+                })
+                .clicked();
             if saving {
                 ui.label(theme::muted("Saving"));
                 ui.add(egui::Spinner::new().size(14.0));
@@ -731,11 +754,32 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
         },
     );
     app.transactions.flush_now |= flush;
+    if run && by_hand > 0 && !confirm {
+        // Hand edits would be lost, so it takes a second press.
+        app.transactions.confirm_run = true;
+    } else if run {
+        app.transactions.confirm_run = false;
+        if ids.is_empty() {
+            app.change("Running the rules", |s| {
+                s.apply_rules(false)
+                    .map(|n| format!("Rules ran. {n} rows changed."))
+            });
+        } else {
+            let said = format!("Rules ran on {} rows", ids.len());
+            app.change("Running the rules", move |s| {
+                let edits: Vec<Edit> = ids.into_iter().map(Edit::Reset).collect();
+                s.apply_edits(&edits).map(|()| said)
+            });
+        }
+    }
 }
 
 /// Edit mode, second block: choose rows, stage one change for all of them, then press Apply.
 fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
     let n = app.transactions.picked.len();
+    if n == 0 {
+        app.transactions.confirm_run = false;
+    }
     ui.add_space(4.0);
     let mut cats: Vec<String> = app.data.categories.iter().map(|c| c.0.clone()).collect();
     for t in &app.data.txs {
@@ -902,7 +946,7 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
             edits.extend(b.remove.iter().map(|g| Edit::RemoveTag(id, g.clone())));
         }
         app.transactions.bulk_saving = true;
-        app.save_edits(&ui.ctx().clone(), edits);
+        app.save_edits(edits, "Rows updated");
     }
 }
 

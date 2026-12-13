@@ -17,10 +17,10 @@ flowchart LR
 ```mermaid
 flowchart LR
   U[User: drop or choose file] --> J[Worker thread: pdf::to_text and bank::parse_any]
-  J --> M[App::finish_jobs: Store::import]
+  J --> M[App::import: job in the queue]
   M --> L[Data::load: rows, Sorter, accounts]
   L --> S[Screens: overview, transactions, outlook, recurring, patterns, accounts]
-  S -->|create, edit, delete category, pattern, rule or tag; set label| M2[Store]
+  S -->|App::run: every change| M2[Job queue: worker thread and its Store]
   M2 --> L
 ```
 
@@ -43,13 +43,13 @@ Each row holds its own `category` and tags (`txn_tags`). Two sources write them:
 
 ## Edit mode (Transactions)
 
-`transactions.rs` `Rows::cell` (Edit mode) reports `Change` values. Inline ones go into `State::pending_cat` and `pending_tags` (the cells show them at once). `transactions::tick` (every frame) waits until the person has paused for 1 s (the pointer on an edited row or an open menu counts as busy; leaving Edit mode or the screen, or "Save now", saves at once), builds `store::Edit` values and calls `App::save_edits`. That spawns a worker thread: it opens its own `Store`, runs `Store::apply_edits` in one transaction, runs `Data::load`, and sends the new `Data` back over `save_rx`. `App::finish_saves` swaps it in and calls `State::saved`. One save runs at a time. The bulk card stages `Bulk` fields and runs the same path when Apply is pressed. `category_picker` and `tag_picker` (`patterns.rs`) save nothing. A new name is stored only when Apply or Save flow runs.
+`transactions.rs` `Rows::cell` (Edit mode) reports `Change` values. Inline ones go into `State::pending_cat` and `pending_tags` (the cells show them at once). `transactions::tick` (every frame) waits until the person has paused for 1 s (the pointer on an edited row or an open menu counts as busy; leaving Edit mode or the screen, or "Save now", saves at once), builds `store::Edit` values and calls `App::save_edits`, which puts one job in the queue. The bulk card stages `Bulk` fields and runs the same path when Apply is pressed. "Run rules" sends `Edit::Reset` for the ticked rows, or `apply_rules(false)` when no row is ticked. `category_picker` and `tag_picker` (`patterns.rs`) save nothing. A new name is stored only when Apply or Save flow runs.
 
 Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-narration:` and others); `Query::matches` runs per row; `search::suggest` lists names and values for the word being typed.
 
 ## Categories, patterns, rules, tags (CRUD)
 
-UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows, in a popup on the screen that asked (`patterns::popups`). "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern. "Add to pattern" opens the same dialog with the label of the chosen pattern.
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `tag_colors`, `txn_tags`, `txns`) -> `Data::load` on the worker thread -> `App::set_data`. The flow editor shows the number of rows at each box before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens a new flow with a pattern and tags from the chosen rows, in a popup on the screen that asked (`patterns::popups`). "Make a pattern" calls `State::start_pattern`, which opens the pattern dialog. A label that exists adds the regexes to that pattern. "Add to pattern" opens the same dialog with the label of the chosen pattern.
 
 `patterns.rs` `rule_editor` edits a flow of boxes (`rules::Step`) in the Rules list. It keeps a new pattern, category and tag in the form and saves them with the flow. `Store::set_rule_off` and `Store::restore_rule` change a system flow. `rules::Sorter` runs each flow from top to bottom. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
 
@@ -64,3 +64,7 @@ All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app da
 ## Toasts
 
 A change that works sets `App::done`. A failure sets `App::error`. `App::toasts` (`main.rs`) shows each as a toast at the bottom right on the next frame. An error toast stays until you close it. The export worker thread pushes its own toast.
+
+## Job queue
+
+All changes to the database go through `App::run` (`jobs.rs`). One worker thread with its own `Store` runs them in the order they were asked. After each job it runs `Data::load` and sends the result back. `App::finish_queue` shows the new data, then runs the follow-up of the screen (close a form, untick rows). When a job fails, the form stays open. `Store::on_progress` reports the rows that `apply_rules` and `apply_edits` have done, and `App::progress_bar` shows them. The screens still read the store on the UI thread.

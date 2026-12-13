@@ -893,7 +893,9 @@ impl Store {
         let rows = self.stored_rows().map_err(db)?;
         self.atomic(|| {
             let mut changed = 0;
-            for r in rows.iter().filter(|r| all || !r.edited) {
+            let todo: Vec<_> = rows.iter().filter(|r| all || !r.edited).collect();
+            for (i, r) in todo.iter().enumerate() {
+                self.step(i + 1, todo.len());
                 let s = sorter.sort(&r.txn);
                 if s.category == r.category && s.tags == r.tags && !r.edited {
                     continue;
@@ -928,7 +930,8 @@ impl Store {
     pub fn apply_edits(&self, edits: &[Edit]) -> Res<()> {
         self.atomic(|| {
             let mut reset = false;
-            for e in edits {
+            for (i, e) in edits.iter().enumerate() {
+                self.step(i + 1, edits.len());
                 match e {
                     Edit::Category(id, c) => self.set_txn_category(*id, c.as_deref())?,
                     Edit::AddTag(id, g) => self.add_tag(*id, g)?,
@@ -1367,6 +1370,18 @@ mod tests {
         let (_, saved) =
             crate::backup::groups_and_rules(&s.patterns().unwrap(), &s.rules().unwrap());
         assert!(saved.iter().any(|r| r.patterns.is_empty()));
+    }
+
+    #[test]
+    fn running_the_rules_reports_how_far_it_is() {
+        let mut s = store();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = seen.clone();
+        s.on_progress(move |n, of| out.lock().unwrap().push((n, of)));
+        s.apply_rules(true).unwrap();
+        let seen = seen.lock().unwrap();
+        let of = s.stored_rows().unwrap().len();
+        assert_eq!((seen.len(), seen.last()), (of, Some(&(of, of))));
     }
 
     #[test]

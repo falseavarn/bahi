@@ -7,6 +7,7 @@ mod about;
 mod accounts;
 mod data;
 mod export;
+mod jobs;
 mod outlook;
 mod overview;
 mod paths;
@@ -132,14 +133,14 @@ pub struct App {
     pub error: Option<String>,
     /// What just worked, shown as a toast on the next frame.
     pub done: Option<String>,
+    /// The changes waiting for the worker thread.
+    pub queue: jobs::Queue,
     pub jobs: Vec<Job>,
     next_job: u64,
     tx: Sender<Parsed>,
     rx: Receiver<Parsed>,
     /// A save of row edits is running on a worker thread. One at a time.
     pub saving: bool,
-    save_tx: Sender<Result<Data, String>>,
-    save_rx: Receiver<Result<Data, String>>,
     /// Files chosen in the dialog, which runs on its own thread.
     picked: Arc<Mutex<Vec<PathBuf>>>,
     /// Dev only: `BAHI_SHOT=file.ppm` saves one frame and exits. `BAHI_SCREEN=1..5` picks the screen.
@@ -158,8 +159,8 @@ pub struct App {
 
 impl App {
     fn new(db_path: String, store: Store, data: Data) -> App {
+        let queue_path = db_path.clone();
         let (tx, rx) = channel();
-        let (save_tx, save_rx) = channel();
         let mut screen = if data.accounts.is_empty() {
             Screen::Accounts
         } else {
@@ -181,13 +182,12 @@ impl App {
             include_transfers: false,
             error: None,
             done: None,
+            queue: jobs::Queue::new(queue_path),
             jobs: Vec::new(),
             next_job: 1,
             tx,
             rx,
             saving: false,
-            save_tx,
-            save_rx,
             picked: Default::default(),
             logo: None,
             shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
@@ -220,19 +220,22 @@ impl App {
         }
     }
 
-    /// Say how a change went.
-    pub fn report<T>(&mut self, result: Result<T, String>, said: &str) {
-        match result {
-            Ok(_) => self.done = Some(said.into()),
+    /// Read the data again after a test changed the store itself.
+    #[cfg(test)]
+    pub fn reload(&mut self) {
+        match Data::load(&self.store) {
+            Ok(d) => self.set_data(d),
             Err(e) => self.error = Some(e),
         }
     }
 
-    pub fn reload(&mut self) {
-        match Data::load(&self.store) {
-            Ok(d) => self.data = d,
-            Err(e) => self.error = Some(e),
+    /// Show newly loaded data.
+    pub fn set_data(&mut self, data: Data) {
+        // The chosen row is an index, so it holds only while the rows are the same.
+        if data.txs.len() != self.data.txs.len() {
+            self.transactions.selected = None;
         }
+        self.data = data;
         if self
             .account
             .is_some_and(|id| !self.data.accounts.iter().any(|a| a.account.id == id))
@@ -240,44 +243,30 @@ impl App {
             self.account = None;
         }
         self.patterns.unmatched = None;
-        self.transactions.selected = None;
+        self.recurring.stale();
     }
 
-    /// Save row edits on a worker thread: it opens its own connection, applies the edits in one
-    /// transaction and loads the data again, so the window never waits. Does nothing while a save runs.
-    pub fn save_edits(&mut self, ctx: &egui::Context, edits: Vec<bahi_core::store::Edit>) {
+    /// A statement is being read.
+    pub fn reading(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::Reading))
+    }
+
+    /// Save row edits. Does nothing while a save of row edits waits.
+    pub fn save_edits(&mut self, edits: Vec<bahi_core::store::Edit>, said: &'static str) {
         if edits.is_empty() || self.saving {
             return;
         }
         self.saving = true;
-        let (tx, ctx, path) = (self.save_tx.clone(), ctx.clone(), self.db_path.clone());
-        std::thread::spawn(move || {
-            let result = Store::open(&path).map_err(|e| e.to_string()).and_then(|s| {
-                s.apply_edits(&edits)?;
-                Data::load(&s)
-            });
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-    }
-
-    fn finish_saves(&mut self) {
-        while let Ok(result) = self.save_rx.try_recv() {
-            self.saving = false;
-            let ok = result.is_ok();
-            match result {
-                Ok(d) => {
-                    // Inline edits save by themselves and say so in the table. Only Apply toasts.
-                    if self.transactions.applying() {
-                        self.done = Some("Rows updated".into());
-                    }
-                    self.data = d;
-                    self.patterns.unmatched = None;
-                }
-                Err(e) => self.error = Some(e),
-            }
-            self.transactions.saved(ok);
-        }
+        self.run(
+            "Saving rows",
+            move |s| s.apply_edits(&edits).map(|()| said.to_string()),
+            |app, ok| {
+                app.saving = false;
+                app.transactions.saved(ok);
+            },
+        );
     }
 
     /// Read a statement on a worker thread, so a large PDF does not freeze the window.
@@ -326,25 +315,11 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             self.jobs[pos].state = match result {
-                Ok((bank, s)) => match self.store.import(bank, &s, &name) {
-                    Ok(i) => {
-                        self.reload();
-                        self.done = Some(format!(
-                            "{name}: {} new rows, {} already here",
-                            i.added, i.skipped
-                        ));
-                        JobState::Done {
-                            bank,
-                            rows: s.txns.len(),
-                            added: i.added,
-                            skipped: i.skipped,
-                        }
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("{name}: {e}"));
-                        JobState::Failed(e.to_string())
-                    }
-                },
+                Ok((bank, s)) => {
+                    self.import(id, bank, s, name);
+                    // Still busy until the rows are in.
+                    JobState::Reading
+                }
                 Err(Fail::NeedsPassword) => JobState::NeedsPassword,
                 Err(Fail::WrongPassword) => JobState::WrongPassword,
                 Err(Fail::Other(e)) => {
@@ -353,6 +328,38 @@ impl App {
                 }
             };
         }
+    }
+
+    fn import(&mut self, id: u64, bank: Bank, st: Statement, name: String) {
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(Err(String::new())));
+        let out = counts.clone();
+        let rows = st.txns.len();
+        self.run(
+            "Importing rows",
+            move |s| {
+                let result = s.import(bank, &st, &name).map_err(|e| e.to_string());
+                let said = result
+                    .as_ref()
+                    .map(|i| format!("{name}: {} new rows, {} already here", i.added, i.skipped));
+                let said = said.map_err(|e| format!("{name}: {e}"));
+                *out.lock().unwrap() = result;
+                said
+            },
+            move |app, _| {
+                let Some(job) = app.jobs.iter_mut().find(|j| j.id == id) else {
+                    return;
+                };
+                job.state = match &*counts.lock().unwrap() {
+                    Ok(i) => JobState::Done {
+                        bank,
+                        rows,
+                        added: i.added,
+                        skipped: i.skipped,
+                    },
+                    Err(e) => JobState::Failed(e.clone()),
+                };
+            },
+        );
     }
 
     pub fn pick_files(&self, ctx: &egui::Context) {
@@ -405,8 +412,9 @@ impl App {
     /// One frame of the whole app. The UI tests call it without a window.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.queue.ctx = ctx.clone();
         self.finish_jobs();
-        self.finish_saves();
+        self.finish_queue();
         transactions::tick(self, &ctx);
         self.take_picked(&ctx);
         self.dev_screenshot(&ctx);
@@ -455,6 +463,7 @@ impl App {
             Screen::Accounts => accounts::show(self, ui),
         });
         patterns::popups(self, &ctx);
+        self.progress_bar(&ctx);
         self.toasts(&ctx);
         keep_lists_above_dialogs(&ctx);
     }

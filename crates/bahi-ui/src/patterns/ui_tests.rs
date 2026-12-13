@@ -27,12 +27,13 @@ fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
 impl Win {
     /// The smallest window the app allows, with three made-up debits no pattern matches.
     fn new() -> Win {
-        Win::on(":memory:")
-    }
-
-    /// `path` must be a file when the test saves through the worker thread.
-    fn on(path: &str) -> Win {
-        let mut store = Store::open(path).unwrap();
+        // A file, because the worker thread opens its own connection.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("bahi-ui-{}-{n}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy().into_owned();
+        let mut store = Store::open(&path).unwrap();
         let txns = (1..=3)
             .map(|d| Txn {
                 date: chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap(),
@@ -51,7 +52,7 @@ impl Win {
         };
         store.import(Bank::Axis, &st, "made-up").unwrap();
         let data = Data::load(&store).unwrap();
-        let app = App::new(path.into(), store, data);
+        let app = App::new(path.clone(), store, data);
         let ctx = egui::Context::default();
         theme::fonts(&ctx);
         theme::look(&ctx);
@@ -82,8 +83,18 @@ impl Win {
         }
     }
 
-    /// A few frames, so dialogs finish opening.
+    /// A few frames, so dialogs finish opening and queued changes come back.
     fn settle(&mut self) {
+        for _ in 0..6 {
+            self.frame(vec![]);
+        }
+        for _ in 0..1000 {
+            if !self.app.queue.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.frame(vec![]);
+        }
         for _ in 0..6 {
             self.frame(vec![]);
         }
@@ -484,6 +495,29 @@ fn a_flow_is_saved_with_params_and_no_pattern() {
 }
 
 #[test]
+fn run_rules_takes_hand_edits_back_after_a_second_press() {
+    let mut w = Win::new();
+    let ids: Vec<i64> = w.app.data.txs.iter().map(|t| t.id).collect();
+    w.app.store.set_txn_category(ids[0], Some("Mine")).unwrap();
+    w.app.reload();
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.tick_for_test(&ids);
+    w.click("Run rules on 3 rows");
+    assert!(w.app.data.txs.iter().any(|t| t.edited));
+    w.click("Drop hand edits of 1 row?");
+    assert!(
+        w.app
+            .data
+            .txs
+            .iter()
+            .all(|t| !t.edited && t.category.is_none()),
+        "{:?}",
+        w.app.error
+    );
+    w.find("Rules ran on 3 rows");
+}
+
+#[test]
 fn a_system_flow_is_edited_restored_and_disabled() {
     let mut w = Win::new();
     w.size.y = 900.0;
@@ -507,9 +541,7 @@ fn a_system_flow_is_edited_restored_and_disabled() {
 
 #[test]
 fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
-    let db = std::env::temp_dir().join(format!("bahi-ui-test-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&db);
-    let mut w = Win::on(db.to_str().unwrap());
+    let mut w = Win::new();
     let ids: Vec<i64> = w.app.data.txs.iter().map(|t| t.id).collect();
     w.app.screen = Screen::Transactions;
     w.app.transactions.tick_for_test(&ids);
@@ -527,13 +559,6 @@ fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
     };
     assert!(!has(&w));
     w.click("Apply to 3 rows");
-    for _ in 0..50 {
-        if !w.app.saving {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        w.frame(vec![]);
-    }
     assert!(has(&w), "{:?}", w.app.error);
 
     w.app.screen = Screen::Transactions;
@@ -566,5 +591,10 @@ fn the_bulk_card_makes_a_category_only_on_apply_and_a_pattern_from_rows() {
         .unwrap()
         .regexes;
     assert!(regexes.len() > 1 && regexes.contains(&"NOMATCH".to_string()));
-    let _ = std::fs::remove_file(&db);
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.app.db_path);
+    }
 }

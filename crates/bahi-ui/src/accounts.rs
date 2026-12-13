@@ -186,9 +186,10 @@ fn table(app: &mut App, ui: &mut egui::Ui) {
         },
     );
     if let Some((id, text)) = label_change {
-        if let Err(e) = app.store.set_label(id, text.trim()) {
-            app.error = Some(e.to_string());
-        }
-        app.reload();
+        app.change("Saving the label", move |s| {
+            s.set_label(id, text.trim())
+                .map(|_| "Label saved".into())
+                .map_err(|e| e.to_string())
+        });
     }
 }

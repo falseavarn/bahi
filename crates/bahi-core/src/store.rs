@@ -18,7 +18,10 @@ pub enum Edit {
     Reset(i64),
 }
 
-pub struct Store(pub(crate) Connection);
+pub struct Store(pub(crate) Connection, Option<Progress>);
+
+/// Told how many rows of a long change are done, and how many there are.
+type Progress = Box<dyn Fn(usize, usize) + Send>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -147,6 +150,17 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Watch the long changes: the rules on all rows, an import and a batch of row edits.
+    pub fn on_progress(&mut self, f: impl Fn(usize, usize) + Send + 'static) {
+        self.1 = Some(Box::new(f));
+    }
+
+    pub(crate) fn step(&self, done: usize, of: usize) {
+        if let Some(f) = &self.1 {
+            f(done, of);
+        }
+    }
+
     /// Make the tables of a new database. A database from an older Bahi is refused and left
     /// as it is.
     pub(crate) fn init(conn: Connection) -> Result<Store> {
@@ -157,7 +171,7 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let store = Store(conn);
+        let store = Store(conn, None);
         if version >= SCHEMA_VERSION {
             // Tables added later within one version.
             store.0.execute_batch(SCHEMA)?;

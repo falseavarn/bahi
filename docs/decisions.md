@@ -419,3 +419,14 @@ Decision: `patterns::popups` draws the pattern dialog and a rule popup on any sc
 
 Reason: the founder wants to see that a change worked or failed.
 Decision: FastFrame `Notifications`, bottom right. The toasts replace the error line at the top of the screen. Inline cell edits show no toast, because they save by themselves.
+
+## 2026-12-13: Every change runs in a job queue
+
+Reason: the founder wants async updates with progress bars.
+Decision: `jobs.rs` runs each change on one worker thread, in order. A form closes only when its job works. The bar floats at the bottom and shows after 150 ms, so quick saves do not flash.
+Rejected: one thread for each change (two writers at the same time). A bar inside the layout (it would move the screen).
+
+## 2026-12-13: Run rules on Transactions
+
+Reason: the founder wants to run the rules from Edit mode.
+Decision: with ticked rows, "Run rules" drops their hand edits and sorts them. It asks for a second press when a ticked row was edited by hand. With no ticked row, it sorts all rows that were not edited by hand.

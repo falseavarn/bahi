@@ -17,7 +17,14 @@ enum Tab {
     Ungrouped,
 }
 
+/// A change to the store, and what the screen does when it worked.
+type Asked = (
+    Box<dyn FnOnce(&Store) -> Result<(), String> + Send>,
+    Box<dyn FnOnce(&mut State)>,
+);
+
 pub struct State {
+    asked: Vec<Asked>,
     cadence: Option<Cadence>,
     show_lapsed: bool,
     tab: Tab,
@@ -57,6 +64,7 @@ impl Default for State {
             rule_value: String::new(),
             rule_group: None,
             rule_edit: None,
+            asked: Vec::new(),
             error: None,
             loaded: false,
             groups: Vec::new(),
@@ -85,20 +93,24 @@ impl State {
         }
     }
 
-    /// Run a change on the store, show its error, and read the store again.
-    fn change(&mut self, store: &Store, f: impl FnOnce(&Store) -> Result<(), String>) -> bool {
-        let ok = match f(store) {
-            Ok(()) => {
-                self.error = None;
-                true
-            }
-            Err(e) => {
-                self.error = Some(e);
-                false
-            }
-        };
-        self.reload(store);
-        ok
+    /// Ask for a change to the groups or their rules. It goes to the job queue at the end of
+    /// the frame.
+    fn change(&mut self, f: impl FnOnce(&Store) -> Result<(), String> + Send + 'static) {
+        self.change_then(f, |_| {});
+    }
+
+    /// `then` runs when the change worked.
+    fn change_then(
+        &mut self,
+        f: impl FnOnce(&Store) -> Result<(), String> + Send + 'static,
+        then: impl FnOnce(&mut State) + 'static,
+    ) {
+        self.asked.push((Box::new(f), Box::new(then)));
+    }
+
+    /// Read the groups and rules again on the next frame.
+    pub fn stale(&mut self) {
+        self.loaded = false;
     }
 }
 
@@ -130,6 +142,21 @@ fn tab_button(ui: &mut egui::Ui, label: String, on: bool) -> bool {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    screen(app, ui);
+    for (work, then) in std::mem::take(&mut app.recurring.asked) {
+        app.run(
+            "Saving",
+            move |s| work(s).map(|()| String::new()),
+            |app, ok| {
+                if ok {
+                    then(&mut app.recurring);
+                }
+            },
+        );
+    }
+}
+
+fn screen(app: &mut App, ui: &mut egui::Ui) {
     let Some(as_of) = app.data.as_of else {
         ui.add_space(24.0);
         ui.label("Nothing to show yet.");
@@ -278,15 +305,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 || (enter && !name.trim().is_empty());
             if add {
                 let n = name.clone();
-                let mut made = None;
-                if s.change(&app.store, |st| {
-                    st.add_rec_group(&n).map(|g| made = Some(g))
-                }) {
-                    if let Some(g) = made {
-                        s.tab = Tab::Group(g);
-                    }
-                    keep = false;
-                }
+                let made = name.trim().to_string();
+                s.change_then(
+                    move |st| st.add_rec_group(&n).map(|_| ()),
+                    |s| {
+                        s.tab = Tab::Group(made);
+                        s.new_group = None;
+                    },
+                );
             }
             if ui.add(Button::new("Cancel")).clicked() || esc {
                 keep = false;
@@ -345,9 +371,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .clicked()
                 {
                     let n = g.clone();
-                    s.change(&app.store, |st| {
-                        st.delete_rec_group(&n).map_err(|e| e.to_string())
-                    });
+                    s.change(move |st| st.delete_rec_group(&n).map_err(|e| e.to_string()));
                     s.tab = Tab::All;
                     s.confirm_delete = false;
                 }
@@ -372,10 +396,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     || (enter && !name.trim().is_empty())
                 {
                     let (old, new) = (g.clone(), name.clone());
-                    if s.change(&app.store, |st| st.rename_rec_group(&old, &new)) {
-                        s.tab = Tab::Group(new.trim().to_string());
-                        keep = false;
-                    }
+                    let to = new.trim().to_string();
+                    s.change_then(
+                        move |st| st.rename_rec_group(&old, &new),
+                        |s| {
+                            s.tab = Tab::Group(to);
+                            s.rename = None;
+                        },
+                    );
                 }
                 if keep {
                     s.rename = Some(name);
@@ -396,20 +424,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if s.rules_open {
-        rules_panel(ui, s, &app.store);
+        rules_panel(ui, s);
     }
 
     if listed.is_empty() {
         empty(ui, hidden_lapsed);
         return;
     }
-    table(ui, s, &app.store, &listed, &placed, as_of);
+    table(ui, s, &listed, &placed, as_of);
 }
 
 fn table(
     ui: &mut egui::Ui,
     s: &mut State,
-    store: &Store,
     listed: &[usize],
     placed: &[Option<(String, bool)>],
     as_of: chrono::NaiveDate,
@@ -539,20 +566,18 @@ fn table(
     );
     for (merchant, group) in make_rule {
         // The rule takes over from the hand pick, so the charge shows as sorted by rule.
-        if s.change(store, |st| {
-            st.add_rec_rule(&group, RuleField::Merchant, &merchant)
-                .map(|_| ())
-        }) {
-            s.change(store, |st| st.set_rec_assign(&merchant, None));
-        }
+        s.change(move |st| {
+            st.add_rec_rule(&group, RuleField::Merchant, &merchant)?;
+            st.set_rec_assign(&merchant, None)
+        });
     }
     for (merchant, group) in assign {
-        s.change(store, |st| st.set_rec_assign(&merchant, group.as_deref()));
+        s.change(move |st| st.set_rec_assign(&merchant, group.as_deref()));
     }
 }
 
 /// Inline, under the tabs: the rules in the order they are tried, and a row to add one.
-fn rules_panel(ui: &mut egui::Ui, s: &mut State, store: &Store) {
+fn rules_panel(ui: &mut egui::Ui, s: &mut State) {
     ui.add_space(6.0);
     theme::card(ui, |ui| {
         ui.label(RichText::new("Auto-sort rules").strong());
@@ -608,18 +633,14 @@ fn rules_panel(ui: &mut egui::Ui, s: &mut State, store: &Store) {
                 (Some(r.id), r.field, r.value, Some(r.group));
         }
         if let Some(id) = up.or(down) {
-            s.change(store, |st| {
-                st.move_rec_rule(id, up.is_some())
-                    .map_err(|e| e.to_string())
-            });
+            let up = up.is_some();
+            s.change(move |st| st.move_rec_rule(id, up).map_err(|e| e.to_string()));
         }
         if let Some(id) = del {
             if s.rule_edit == Some(id) {
                 s.rule_edit = None;
             }
-            s.change(store, |st| {
-                st.delete_rec_rule(id).map_err(|e| e.to_string())
-            });
+            s.change(move |st| st.delete_rec_rule(id).map_err(|e| e.to_string()));
         }
         ui.add_space(6.0);
         let mut add = false;
@@ -692,14 +713,16 @@ fn rules_panel(ui: &mut egui::Ui, s: &mut State, store: &Store) {
                 s.rule_group.clone().unwrap_or_default(),
             );
             let editing = s.rule_edit;
-            let ok = s.change(store, |st| match editing {
-                Some(id) => st.update_rec_rule(id, &g, f, &v),
-                None => st.add_rec_rule(&g, f, &v).map(|_| ()),
-            });
-            if ok {
-                s.rule_value.clear();
-                s.rule_edit = None;
-            }
+            s.change_then(
+                move |st| match editing {
+                    Some(id) => st.update_rec_rule(id, &g, f, &v),
+                    None => st.add_rec_rule(&g, f, &v).map(|_| ()),
+                },
+                |s| {
+                    s.rule_value.clear();
+                    s.rule_edit = None;
+                },
+            );
         }
     });
     ui.add_space(6.0);

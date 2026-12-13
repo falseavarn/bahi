@@ -78,29 +78,38 @@ impl App {
     }
 
     pub fn restore_file(&mut self, path: &std::path::Path) {
-        let result = std::fs::read_to_string(path)
+        let read = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|t| Backup::from_toml(&t))
-            .and_then(|b| self.store.restore(&b));
-        let msg = match result {
-            Ok(r) => {
-                self.reload();
-                (
-                    true,
+            .and_then(|t| Backup::from_toml(&t));
+        let backup = match read {
+            Ok(b) => b,
+            Err(e) => {
+                let e = format!("Restore failed: {e}");
+                *self.export.message.lock().unwrap() = Some((false, e.clone()));
+                self.export.open = true;
+                self.error = Some(e);
+                return;
+            }
+        };
+        let message = self.export.message.clone();
+        self.run(
+            "Restoring the backup",
+            move |s| {
+                let result = s.restore(&backup).map(|r| {
                     format!(
                         "Restored {} accounts. Added {} rows ({} were already here), {} patterns and {} rules.",
                         r.accounts, r.added, r.skipped, r.patterns_added, r.rules_added
-                    ),
-                )
-            }
-            Err(e) => (false, format!("Restore failed: {e}")),
-        };
-        match &msg {
-            (true, m) => self.done = Some(m.clone()),
-            (false, m) => self.error = Some(m.clone()),
-        }
-        *self.export.message.lock().unwrap() = Some(msg);
-        self.export.open = true;
+                    )
+                });
+                let result = result.map_err(|e| format!("Restore failed: {e}"));
+                *message.lock().unwrap() = Some(match &result {
+                    Ok(m) => (true, m.clone()),
+                    Err(e) => (false, e.clone()),
+                });
+                result
+            },
+            |app, _| app.export.open = true,
+        );
     }
 
     fn save(&self, ctx: &egui::Context, kind: Kind) {

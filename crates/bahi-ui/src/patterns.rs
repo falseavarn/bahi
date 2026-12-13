@@ -642,20 +642,29 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         Some(Pending::ApplyAll { .. }) => "Rules applied to all rows",
         None => "",
     };
-    let result = match pending {
-        Some(Pending::Pattern { id, .. }) => app.store.delete_pattern(id).map(|_| ()),
-        Some(Pending::Combine { ids, label }) => app
-            .store
-            .combine_patterns(&ids, &label)
-            .map(|_| app.patterns.combine = None),
-        Some(Pending::Category { name, .. }) => app.store.delete_category(&name).map(|_| ()),
-        Some(Pending::Tag { name }) => app.store.delete_tag(&name),
-        Some(Pending::Rule { id }) => app.store.delete_rule(id),
-        Some(Pending::ApplyAll { .. }) => app.store.apply_rules(true).map(|_| ()),
-        None => Ok(()),
+    let Some(pending) = pending else {
+        return;
     };
-    app.report(result, said);
-    app.reload();
+    let combined = matches!(pending, Pending::Combine { .. });
+    app.run(
+        "Saving",
+        move |s| {
+            match pending {
+                Pending::Pattern { id, .. } => s.delete_pattern(id).map(|_| ()),
+                Pending::Combine { ids, label } => s.combine_patterns(&ids, &label).map(|_| ()),
+                Pending::Category { name, .. } => s.delete_category(&name).map(|_| ()),
+                Pending::Tag { name } => s.delete_tag(&name),
+                Pending::Rule { id } => s.delete_rule(id),
+                Pending::ApplyAll { .. } => s.apply_rules(true).map(|_| ()),
+            }
+            .map(|()| said.to_string())
+        },
+        move |app, ok| {
+            if ok && combined {
+                app.patterns.combine = None;
+            }
+        },
+    );
 }
 
 /// The names of all categories, from the store.
@@ -921,30 +930,23 @@ fn do_act(app: &mut App, act: Option<Act>) {
             app.patterns.tab = Tab::Rules;
             app.patterns.rule_form = RuleForm::edit(r);
         }
-        Act::ToggleRule(id, off) => {
-            let result = app.store.set_rule_off(id, off);
-            app.report(
-                result,
-                if off {
-                    "Flow turned off"
-                } else {
-                    "Flow turned on"
-                },
-            );
-            app.reload();
-        }
-        Act::RestoreRule(id) => {
-            let result = app.store.restore_rule(id);
-            app.report(result, "Flow restored");
-            app.reload();
-        }
-        Act::DeleteRule(id) => app.patterns.confirm = Some(Pending::Rule { id }),
-        Act::MoveRule(id, up) => {
-            if let Err(e) = app.store.move_rule(id, up) {
-                app.error = Some(e);
+        Act::ToggleRule(id, off) => app.change("Saving", move |s| {
+            s.set_rule_off(id, off)?;
+            Ok(if off {
+                "Flow turned off"
+            } else {
+                "Flow turned on"
             }
-            app.reload();
-        }
+            .into())
+        }),
+        Act::RestoreRule(id) => app.change("Restoring the flow", move |s| {
+            s.restore_rule(id)?;
+            Ok("Flow restored".into())
+        }),
+        Act::DeleteRule(id) => app.patterns.confirm = Some(Pending::Rule { id }),
+        Act::MoveRule(id, up) => app.change("Saving", move |s| {
+            s.move_rule(id, up).map(|_| String::new())
+        }),
         Act::NewRule(category) => {
             app.patterns.tab = Tab::Rules;
             let mut f = RuleForm::new();
@@ -1126,12 +1128,12 @@ fn patterns_view(app: &mut App, ui: &mut egui::Ui) {
             .on_hover_text("Adds back a built-in pattern or rule that you deleted or changed. Your changes stay.")
             .clicked()
         {
-            match app.store.restore_builtins() {
-                Ok(0) => app.done = Some("Every built-in pattern and rule is here already.".into()),
-                Ok(n) => app.done = Some(format!("{n} built-in patterns and rules came back.")),
-                Err(e) => app.error = Some(e),
-            }
-            app.reload();
+            app.change("Restoring built-ins", |s| {
+                Ok(match s.restore_builtins()? {
+                    0 => "Every built-in pattern and rule is here already.".into(),
+                    n => format!("{n} built-in patterns and rules came back."),
+                })
+            });
         }
     });
     if editing {
@@ -1808,6 +1810,7 @@ fn save_colors(
 }
 
 fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
+    let busy = app.queue.busy();
     if !app.patterns.pat_form.open {
         return;
     }
@@ -1883,7 +1886,7 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
             {
                 found_rows(ui, data, hits, f.label.trim());
             }
-            let ready = !f.label.trim().is_empty() && !list.is_empty() && bad.is_none();
+            let ready = !busy && !f.label.trim().is_empty() && !list.is_empty() && bad.is_none();
             ui.add_space(6.0);
             if ui
                 .add_enabled(ready, theme::submit_button(ready, &match (&existing, editing) {
@@ -1904,22 +1907,26 @@ fn pattern_dialog(app: &mut App, ctx: &egui::Context) {
             (None, Some((_, label))) => format!("Added to {label}"),
             (None, None) => format!("Pattern {} added", f.label.trim()),
         };
-        let saved = match (f.editing, &existing) {
-            (Some(id), _) => app.store.update_pattern(id, &f.label, &list),
-            (None, Some((id, _))) => app
-                .store
-                .atomic(|| list.iter().try_for_each(|r| app.store.add_regex(*id, r))),
-            (None, None) => app.store.add_pattern(&f.label, &list).map(|_| ()),
-        };
-        match saved {
-            Ok(()) => {
-                app.patterns.pat_form = PatForm::default();
-                app.done = Some(said);
-                app.transactions.clear_picked();
-                app.reload();
-            }
-            Err(e) => app.error = Some(e),
-        }
+        let (editing, label) = (f.editing, f.label.clone());
+        app.run(
+            "Saving the pattern",
+            move |s| {
+                match (editing, existing) {
+                    (Some(id), _) => s.update_pattern(id, &label, &list),
+                    (None, Some((id, _))) => {
+                        s.atomic(|| list.iter().try_for_each(|r| s.add_regex(id, r)))
+                    }
+                    (None, None) => s.add_pattern(&label, &list).map(|_| ()),
+                }
+                .map(|()| said)
+            },
+            |app, ok| {
+                if ok {
+                    app.patterns.pat_form = PatForm::default();
+                    app.transactions.clear_picked();
+                }
+            },
+        );
     } else if !open {
         app.patterns.pat_form.open = false;
     }
@@ -2276,6 +2283,7 @@ fn flow_problem(steps: &[Step]) -> Option<String> {
 
 /// The open flow, drawn in place in the Rules list.
 fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
+    let busy = app.queue.busy();
     let cats = category_names(app);
     let mut patterns: Vec<(i64, String)> = app
         .data
@@ -2436,7 +2444,7 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 rules::narrowed(&f.patterns, &f.flow())
             };
-            let ready = has_pattern && !f.flow().is_empty() && problem.is_none();
+            let ready = !busy && has_pattern && !f.flow().is_empty() && problem.is_none();
             let top = head
                 .top()
                 .max(ui.clip_rect().top())
@@ -2488,39 +2496,43 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
     }
     if submit {
         let f = &app.patterns.rule_form;
-        let store = &app.store;
-        // One step: the new pattern, categories and tags are made only when the rule is.
-        let saved = store.atomic(|| {
-            let mut patterns = f.patterns.clone();
-            if f.new_pattern {
-                patterns.push(store.add_pattern(&f.label, std::slice::from_ref(&f.regex))?);
-            }
-            let steps = f.flow();
-            let id = match f.editing {
-                Some(id) => {
-                    store.update_rule(id, &patterns, &steps)?;
-                    id
+        let (mut patterns, steps) = (f.patterns.clone(), f.flow());
+        let new = f.new_pattern.then(|| (f.label.clone(), f.regex.clone()));
+        let (editing, name, colors) = (f.editing, f.name.clone(), f.colors.clone());
+        app.run(
+            "Saving the flow",
+            // One step: the new pattern, categories and tags are made only when the rule is.
+            move |s| {
+                s.atomic(|| {
+                    if let Some((label, regex)) = &new {
+                        patterns.push(s.add_pattern(label, std::slice::from_ref(regex))?);
+                    }
+                    let id = match editing {
+                        Some(id) => {
+                            s.update_rule(id, &patterns, &steps)?;
+                            id
+                        }
+                        None => s.add_rule(&patterns, &steps)?,
+                    };
+                    s.set_rule_name(id, &name)?;
+                    save_colors(s, &rules::gives(&steps).tags, &colors)
+                })
+                .map(|()| "Flow saved".into())
+            },
+            |app, ok| {
+                if ok {
+                    app.patterns.rule_form = RuleForm::default();
+                    app.transactions.clear_picked();
                 }
-                None => store.add_rule(&patterns, &steps)?,
-            };
-            store.set_rule_name(id, &f.name)?;
-            save_colors(store, &rules::gives(&steps).tags, &f.colors)
-        });
-        match saved {
-            Ok(()) => {
-                app.patterns.rule_form = RuleForm::default();
-                app.done = Some("Flow saved".into());
-                app.transactions.clear_picked();
-                app.reload();
-            }
-            Err(e) => app.error = Some(e),
-        }
+            },
+        );
     } else if cancel {
         app.patterns.rule_form = RuleForm::default();
     }
 }
 
 fn category_dialog(app: &mut App, ctx: &egui::Context) {
+    let busy = app.queue.busy();
     if !app.patterns.cat_form.open {
         return;
     }
@@ -2544,13 +2556,11 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
                     .width(370.0),
             );
             ui.add_space(6.0);
+            let ready = !busy && !f.name.trim().is_empty();
             if ui
                 .add_enabled(
-                    !f.name.trim().is_empty(),
-                    theme::submit_button(
-                        !f.name.trim().is_empty(),
-                        if renaming { "Rename" } else { "Add category" },
-                    ),
+                    ready,
+                    theme::submit_button(ready, if renaming { "Rename" } else { "Add category" }),
                 )
                 .clicked()
             {
@@ -2559,25 +2569,31 @@ fn category_dialog(app: &mut App, ctx: &egui::Context) {
         });
     if submit {
         let f = &app.patterns.cat_form;
-        let result = match &f.old {
-            Some(old) => app.store.rename_category(old, &f.name),
-            None => app.store.add_category(&f.name),
-        };
-        match result {
-            Ok(()) => {
-                app.patterns.selected = Some(f.name.trim().to_string());
-                app.patterns.cat_form = CatForm::default();
-                app.done = Some("Category saved".into());
-                app.reload();
-            }
-            Err(e) => app.error = Some(e),
-        }
+        let (old, name) = (f.old.clone(), f.name.clone());
+        let chosen = name.trim().to_string();
+        app.run(
+            "Saving the category",
+            move |s| {
+                match &old {
+                    Some(old) => s.rename_category(old, &name),
+                    None => s.add_category(&name),
+                }
+                .map(|()| "Category saved".into())
+            },
+            |app, ok| {
+                if ok {
+                    app.patterns.selected = Some(chosen);
+                    app.patterns.cat_form = CatForm::default();
+                }
+            },
+        );
     } else if !open {
         app.patterns.cat_form.open = false;
     }
 }
 
 fn tag_dialog(app: &mut App, ctx: &egui::Context) {
+    let busy = app.queue.busy();
     if !app.patterns.tag_form.open {
         return;
     }
@@ -2645,7 +2661,7 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
                 color_row(ui, f.name.trim(), hex);
             }
             ui.add_space(6.0);
-            let ok = bahi_core::tags::normalize(&f.name).is_some();
+            let ok = !busy && bahi_core::tags::normalize(&f.name).is_some();
             if ui
                 .add_enabled(
                     ok,
@@ -2658,29 +2674,34 @@ fn tag_dialog(app: &mut App, ctx: &egui::Context) {
         });
     if submit {
         let f = &app.patterns.tag_form;
-        let store = &app.store;
-        let result = (|| {
-            let name = match &f.old {
-                Some(old) => {
-                    store.rename_tag(old, &f.name)?;
-                    bahi_core::tags::normalize(&f.name).unwrap_or_default()
+        let (old, typed, rules, color) = (
+            f.old.clone(),
+            f.name.clone(),
+            f.rules.clone(),
+            f.color.clone(),
+        );
+        app.run(
+            "Saving the tag",
+            move |s| {
+                let name = match &old {
+                    Some(old) => {
+                        s.rename_tag(old, &typed)?;
+                        bahi_core::tags::normalize(&typed).unwrap_or_default()
+                    }
+                    None => s.create_tag(&typed, None)?,
+                };
+                s.set_tag_rules(&name, &rules)?;
+                if let Some(hex) = &color {
+                    s.set_tag_color(&name, hex)?;
                 }
-                None => store.create_tag(&f.name, None)?,
-            };
-            store.set_tag_rules(&name, &f.rules)?;
-            if let Some(hex) = &f.color {
-                store.set_tag_color(&name, hex)?;
-            }
-            Ok::<(), String>(())
-        })();
-        match result {
-            Ok(()) => {
-                app.patterns.tag_form = TagForm::default();
-                app.done = Some("Tag saved".into());
-                app.reload();
-            }
-            Err(e) => app.error = Some(e),
-        }
+                Ok("Tag saved".into())
+            },
+            |app, ok| {
+                if ok {
+                    app.patterns.tag_form = TagForm::default();
+                }
+            },
+        );
     } else if !open {
         app.patterns.tag_form.open = false;
     }
@@ -2956,22 +2977,24 @@ fn apply(app: &mut App, action: Option<Action>) {
         }
         Action::Add { regex, merchant } => {
             let key = key_of(app);
-            let saved = match app.store.find_pattern(&merchant) {
-                Ok(Some(id)) => app.store.add_regex(id, &regex),
-                Ok(None) => app.store.add_pattern(&merchant, &[regex]).map(|_| ()),
-                Err(e) => Err(e.to_string()),
-            };
-            match saved {
-                Ok(()) => {
-                    if let Some(k) = key {
-                        app.patterns.prompts.remove(&k);
+            app.run(
+                "Saving the pattern",
+                move |s| {
+                    match s.find_pattern(&merchant).map_err(|e| e.to_string())? {
+                        Some(id) => s.add_regex(id, &regex),
+                        None => s.add_pattern(&merchant, &[regex]).map(|_| ()),
                     }
-                    app.patterns.done += 1;
-                    app.done = Some("Saved".into());
-                    app.reload();
-                }
-                Err(e) => app.error = Some(e),
-            }
+                    .map(|()| "Saved".into())
+                },
+                move |app, ok| {
+                    if ok {
+                        if let Some(k) = key {
+                            app.patterns.prompts.remove(&k);
+                        }
+                        app.patterns.done += 1;
+                    }
+                },
+            );
         }
     }
 }
@@ -3038,18 +3061,14 @@ enum ColorAction {
 
 fn apply_color(app: &mut App, action: Option<ColorAction>) {
     match action {
-        Some(ColorAction::Set(tag, hex)) => {
-            if let Err(e) = app.store.set_tag_color(&tag, &hex) {
-                app.error = Some(e);
-            }
-            app.reload();
-        }
-        Some(ColorAction::Clear(tag)) => {
-            if let Err(e) = app.store.clear_tag_color(&tag) {
-                app.error = Some(e.to_string());
-            }
-            app.reload();
-        }
+        Some(ColorAction::Set(tag, hex)) => app.change("Saving", move |s| {
+            s.set_tag_color(&tag, &hex).map(|()| String::new())
+        }),
+        Some(ColorAction::Clear(tag)) => app.change("Saving", move |s| {
+            s.clear_tag_color(&tag)
+                .map(|_| String::new())
+                .map_err(|e| e.to_string())
+        }),
         None => {}
     }
 }
