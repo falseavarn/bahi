@@ -201,6 +201,8 @@ pub fn from_text(text: &str) -> Result<Vec<Step>, String> {
 pub struct Rule {
     /// 0 for a built-in rule that is not stored yet.
     pub id: i64,
+    /// What the user calls the flow. '' when not named.
+    pub name: String,
     /// The ids of the patterns the rule takes. A row needs one of them.
     pub patterns: Vec<i64>,
     /// The flow a row of those patterns goes through.
@@ -228,6 +230,7 @@ pub fn builtin() -> (Vec<Pattern>, Vec<Rule>) {
         });
         rules.push(Rule {
             id,
+            name: String::new(),
             patterns: vec![id],
             steps: Step::simple("", &s.category, &[]),
             builtin: true,
@@ -442,6 +445,7 @@ mod tests {
     fn rule(id: i64, pattern: i64, filter: &str, category: &str, tags: &[&str]) -> Rule {
         Rule {
             id,
+            name: String::new(),
             patterns: vec![pattern],
             steps: Step::simple(
                 filter,

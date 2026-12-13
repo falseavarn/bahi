@@ -459,7 +459,7 @@ impl Store {
     pub fn rules(&self) -> DbResult<Vec<Rule>> {
         let mut q = self
             .0
-            .prepare("SELECT id, patterns, steps, builtin, off, changed FROM rules ORDER BY builtin, pos, id")?;
+            .prepare("SELECT id, patterns, steps, builtin, off, changed, name FROM rules ORDER BY builtin, pos, id")?;
         q.query_map([], |r| {
             Ok(Rule {
                 id: r.get(0)?,
@@ -469,6 +469,7 @@ impl Store {
                 builtin: r.get::<_, i64>(3)? != 0,
                 off: r.get::<_, i64>(4)? != 0,
                 changed: r.get::<_, i64>(5)? != 0,
+                name: r.get(6)?,
             })
         })?
         .collect()
@@ -583,6 +584,17 @@ impl Store {
         })
     }
 
+    /// Name a flow. '' takes the name away.
+    pub fn set_rule_name(&self, id: i64, name: &str) -> Res<()> {
+        self.0
+            .execute(
+                "UPDATE rules SET name = ?2 WHERE id = ?1",
+                params![id, name.trim()],
+            )
+            .map(|_| ())
+            .map_err(db)
+    }
+
     /// Disable a flow, or enable it again.
     pub fn set_rule_off(&self, id: i64, off: bool) -> Res<()> {
         self.atomic(|| {
@@ -617,7 +629,10 @@ impl Store {
             self.write_rule_patterns(id, &[pattern])?;
             self.write_rule_steps(id, &Step::simple("", &seed.category, &[]))?;
             self.0
-                .execute("UPDATE rules SET changed = 0 WHERE id = ?1", [id])
+                .execute(
+                    "UPDATE rules SET changed = 0, name = '' WHERE id = ?1",
+                    [id],
+                )
                 .map_err(db)?;
             self.apply_rules(false).map(|_| ())
         })
@@ -1318,6 +1333,8 @@ mod tests {
         assert!(now(&s).builtin && now(&s).changed);
         // Restoring built-ins does not add a second copy of an edited flow.
         assert_eq!(s.restore_builtins().unwrap(), 0);
+        s.set_rule_name(flow.id, " Treats ").unwrap();
+        assert_eq!(now(&s).name, "Treats");
         s.restore_rule(flow.id).unwrap();
         assert_eq!(now(&s), flow);
         assert_eq!(food(&s), before);

@@ -396,3 +396,9 @@ Decision: `Step::If` has `patterns` and `when`. A row must match one of the patt
 Reason: the founder wants user flows first, and system flows that can be turned off and put back.
 Decision: `rules` has the columns `off`, `changed` and `seed`. An edited system flow stays a system flow, so user flows still run before it. Restore reads `seed_patterns.tsv`.
 Rejected: a table of changes (the founder refused a new table).
+
+## 2026-12-13: A rule can have a name
+
+Reason: the founder wants to name rules.
+Decision: the column `rules.name` holds an optional name. The lists show it in place of the pattern labels. Restore of a system flow removes its name.
+Rejected: the name inside the flow TOML (each flow rewrite would have to keep it).

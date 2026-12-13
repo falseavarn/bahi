@@ -92,7 +92,9 @@ CREATE TABLE IF NOT EXISTS rules (
     -- A system flow that the user edited.
     changed  INTEGER NOT NULL DEFAULT 0,
     -- The merchant of the seed line that a system flow came from.
-    seed     TEXT
+    seed     TEXT,
+    -- What the user calls the flow.
+    name     TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS tag_colors (
     tag   TEXT PRIMARY KEY,
@@ -241,6 +243,7 @@ impl Store {
             "off INTEGER NOT NULL DEFAULT 0",
             "changed INTEGER NOT NULL DEFAULT 0",
             "seed TEXT",
+            "name TEXT NOT NULL DEFAULT ''",
         ] {
             let name = column.split(' ').next().unwrap_or_default();
             let has: bool = self.0.query_row(

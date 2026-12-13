@@ -108,6 +108,7 @@ struct RuleForm {
     new_pattern: bool,
     label: String,
     regex: String,
+    name: String,
     /// Search params of the Filter box.
     when: String,
     /// The boxes after the Filter box.
@@ -150,6 +151,7 @@ impl RuleForm {
             open: true,
             reveal: true,
             editing: Some(r.id),
+            name: r.name,
             patterns: r.patterns,
             when,
             steps,
@@ -1278,7 +1280,7 @@ fn rule_header(ui: &mut egui::Ui, full: bool) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
     let [num, pat, filt, cat, tags, _] = rule_cols(rect, full);
-    let mut cols = vec![(pat, "Pattern"), (filt, "Only when"), (tags, "Adds tags")];
+    let mut cols = vec![(pat, "Rule"), (filt, "Only when"), (tags, "Adds tags")];
     if full {
         cols.push((num, "Order"));
         cols.push((cat, "Gives category"));
@@ -1468,14 +1470,17 @@ fn rules_view(app: &mut App, ui: &mut egui::Ui) {
         .enumerate()
         .filter(|(_, r)| !(app.patterns.mine && r.builtin))
         .filter(|(_, r)| {
-            f.is_empty() || app.data.rule_label(r).to_lowercase().contains(&f) || {
-                let g = rules::gives(&r.steps);
-                g.conditions
-                    .iter()
-                    .chain(&g.categories)
-                    .chain(&g.tags)
-                    .any(|t| t.to_lowercase().contains(&f))
-            }
+            f.is_empty()
+                || r.name.to_lowercase().contains(&f)
+                || app.data.rule_patterns(r).to_lowercase().contains(&f)
+                || {
+                    let g = rules::gives(&r.steps);
+                    g.conditions
+                        .iter()
+                        .chain(&g.categories)
+                        .chain(&g.tags)
+                        .any(|t| t.to_lowercase().contains(&f))
+                }
         })
         .collect();
     if app.data.rules.is_empty() {
@@ -2303,6 +2308,14 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
                 Err(e) => Some(e),
             };
             let pass = rows.len();
+            field(ui, "Name", |ui| {
+                ui.add(
+                    fastframe_ui::Input::new(&mut f.name)
+                        .placeholder("Optional, like Home costs")
+                        .width(300.0),
+                );
+            });
+            ui.add_space(6.0);
             let mut add_new = false;
             let offer_new = !f.new_pattern;
             node(
@@ -2442,12 +2455,14 @@ fn rule_editor(app: &mut App, ui: &mut egui::Ui) {
                 patterns.push(store.add_pattern(&f.label, std::slice::from_ref(&f.regex))?);
             }
             let steps = f.flow();
-            match f.editing {
-                Some(id) => store.update_rule(id, &patterns, &steps)?,
-                None => {
-                    store.add_rule(&patterns, &steps)?;
+            let id = match f.editing {
+                Some(id) => {
+                    store.update_rule(id, &patterns, &steps)?;
+                    id
                 }
-            }
+                None => store.add_rule(&patterns, &steps)?,
+            };
+            store.set_rule_name(id, &f.name)?;
             save_colors(store, &rules::gives(&steps).tags, &f.colors)
         });
         match saved {

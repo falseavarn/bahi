@@ -158,7 +158,15 @@ impl Data {
     }
 
     /// The patterns of a rule, by label.
+    /// The name of a rule, or else the labels of its patterns.
     pub fn rule_label(&self, r: &bahi_core::rules::Rule) -> String {
+        if !r.name.is_empty() {
+            return r.name.clone();
+        }
+        self.rule_patterns(r)
+    }
+
+    pub fn rule_patterns(&self, r: &bahi_core::rules::Rule) -> String {
         let labels: Vec<&str> = r.patterns.iter().map(|&p| self.pattern_label(p)).collect();
         labels.join(" or ")
     }

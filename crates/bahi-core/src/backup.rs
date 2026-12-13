@@ -106,6 +106,8 @@ pub struct GroupData {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleData {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// The labels of the patterns. An earlier file wrote one label as `pattern`.
     #[serde(alias = "pattern", deserialize_with = "one_or_many")]
     pub patterns: Vec<String>,
@@ -185,6 +187,7 @@ pub fn groups_and_rules(patterns: &[Pattern], rules: &[Rule]) -> (Vec<GroupData>
                 .map(|p| p.label.clone())
                 .collect();
             (!labels.is_empty()).then(|| RuleData {
+                name: r.name.clone(),
                 patterns: labels,
                 steps: rules::map_patterns(&r.steps, &|id| {
                     patterns
@@ -459,6 +462,9 @@ impl Store {
                         s.add_rule(&patterns, &want)?
                     }
                 };
+                if !r.name.is_empty() {
+                    s.set_rule_name(id, &r.name)?;
+                }
                 if r.off {
                     s.set_rule_off(id, true)?;
                 }

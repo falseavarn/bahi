@@ -432,6 +432,8 @@ fn one_flow_gives_a_category_to_all_and_a_tag_to_each_pattern() {
         .collect();
     w.app.reload();
     w.click("New flow");
+    w.click("Optional, like Home costs");
+    w.frame(vec![Event::Text("Home costs".into())]);
     w.app.patterns.rule_form.patterns = ids.clone();
     w.app.patterns.rule_form.steps = Step::simple("", "Rent + Amenities", &[]);
     for (id, tag) in ids.iter().zip(["rent", "cook", "internet"]) {
@@ -458,6 +460,8 @@ fn one_flow_gives_a_category_to_all_and_a_tag_to_each_pattern() {
             .iter()
             .all(|t| { t.category.as_deref() == Some("Rent + Amenities") && t.tags == ["rent"] })
     );
+    assert_eq!(w.app.data.rules[0].name, "Home costs");
+    w.find("Home costs");
 }
 
 #[test]
