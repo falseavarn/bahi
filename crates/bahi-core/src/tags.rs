@@ -1,9 +1,7 @@
 //! Tags are free labels on a row, on top of its category: category Food, tag "team lunch".
-//! A row can have many. The user adds them by hand, and tag rules add them by narration.
+//! A row can have many. The user adds them by hand, and rules add them by pattern.
 //!
 //! A tag keeps its case and its special characters, with single spaces. "Work" and "work" are two tags.
-
-use regex::RegexSet;
 
 pub const MAX_LEN: usize = 40;
 
@@ -49,48 +47,10 @@ pub fn hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// A regex on the narration (written like a pattern: capitals, no spaces) and the tag it adds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TagRule {
-    pub id: i64,
-    pub tag: String,
-    pub regex: String,
-}
-
 /// "  Team   Lunch " becomes "Team Lunch". `None` for an empty tag or a long one.
 pub fn normalize(tag: &str) -> Option<String> {
     let t = tag.split_whitespace().collect::<Vec<_>>().join(" ");
     (!t.is_empty() && t.chars().count() <= MAX_LEN).then_some(t)
-}
-
-pub struct TagRules {
-    rules: Vec<TagRule>,
-    set: RegexSet,
-}
-
-impl TagRules {
-    pub fn new(rules: &[TagRule]) -> Result<TagRules, String> {
-        let set = RegexSet::new(rules.iter().map(|r| format!("(?i){}", r.regex)))
-            .map_err(|e| e.to_string())?;
-        Ok(TagRules {
-            rules: rules.to_vec(),
-            set,
-        })
-    }
-
-    /// Every tag whose rule matches, sorted, each once.
-    pub fn tags_for(&self, narration: &str) -> Vec<String> {
-        let text = crate::patterns::normalize(narration);
-        let mut v: Vec<String> = self
-            .set
-            .matches(&text)
-            .iter()
-            .map(|i| self.rules[i].tag.clone())
-            .collect();
-        v.sort();
-        v.dedup();
-        v
-    }
 }
 
 #[cfg(test)]
@@ -126,23 +86,5 @@ mod tests {
         let mut more = all.clone();
         more.push("#F4623A".into());
         assert_eq!(suggest_color(&more), "#E8913A");
-    }
-
-    #[test]
-    fn rules_add_every_matching_tag_once() {
-        let r = |id, tag: &str, regex: &str| TagRule {
-            id,
-            tag: tag.into(),
-            regex: regex.into(),
-        };
-        let rules = TagRules::new(&[
-            r(1, "office", "SWIGGY"),
-            r(2, "team lunch", "SWIGGY"),
-            r(3, "office", "ZOMATO"),
-        ])
-        .unwrap();
-        assert_eq!(rules.tags_for("UPI-Swiggy-1"), ["office", "team lunch"]);
-        assert!(rules.tags_for("rent").is_empty());
-        assert!(TagRules::new(&[r(1, "x", "(")]).is_err());
     }
 }

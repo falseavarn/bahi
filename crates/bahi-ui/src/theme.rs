@@ -104,6 +104,24 @@ pub fn primary_button(text: &str) -> fastframe_ui::Button<'static> {
     fastframe_ui::Button::primary(text.to_owned())
 }
 
+/// The primary button of a form. While the form is not ready it is a plain button, because the
+/// faded Ember fill makes its dark label unreadable. Use it with `add_enabled(ready, ..)`.
+pub fn submit_button(ready: bool, text: &str) -> fastframe_ui::Button<'static> {
+    if ready {
+        primary_button(text)
+    } else {
+        fastframe_ui::Button::new(text.to_owned())
+    }
+}
+
+/// A help line under a toolbar. It wraps, so it stays readable in a wide window.
+pub fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(680.0));
+        ui.add(egui::Label::new(muted(text).size(12.0)).wrap());
+    });
+}
+
 /// Draws FastFrame components in the FalseAvarn palette. Call before `style`.
 pub fn look(ctx: &egui::Context) {
     let b = fastframe_ui::BaseColors {
@@ -243,6 +261,32 @@ pub fn dropdown<T: PartialEq + Clone>(
 }
 
 /// A single-line field in the mono face, framed like a FastFrame `Input` (it has no font option).
+/// A monospace text box of `rows` lines, for one regex on each line.
+pub fn mono_multiline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    rows: usize,
+) -> egui::Response {
+    egui::Frame::new()
+        .fill(SUNK)
+        .stroke(Stroke::new(1.0, ACTIVE))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(egui::RichText::new(hint).monospace())
+                    .desired_rows(rows)
+                    .desired_width(width - 22.0),
+            )
+        })
+        .inner
+}
+
 pub fn mono_input(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
     egui::Frame::new()
         .fill(SUNK)

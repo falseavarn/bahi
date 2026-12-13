@@ -1,18 +1,23 @@
 //! All user data as one TOML file, and the way back.
 //!
-//! `bahi_backup.toml` holds every account with its rows, and the user's own patterns. A fresh
-//! install reads it with `Store::restore`. Restoring into a store that already has data adds only
-//! what is missing. Passwords are never stored anywhere, so none is in the file.
+//! `bahi_backup.toml` holds every account with its rows, and the user's patterns and rules. A
+//! fresh install reads it with `Store::restore`. Restoring into a store that already has data
+//! adds only what is missing. Passwords are never stored anywhere, so none is in the file.
 //!
-//! The data export uses the same layout and adds fields that a restore ignores: the merchant and
-//! category of each row, and a summary.
+//! The data export uses the same layout and adds fields that a restore ignores: the merchant of
+//! each row, and a summary.
+//!
+//! Version 2 writes `pattern_groups` and `rules`. Version 1 wrote one `patterns` entry for each
+//! regex, with a category and tags. A restore still reads that, and turns each into a pattern and
+//! a rule.
 
-use crate::{Statement, Txn, bank::Bank, store::Store};
+use crate::{Statement, Txn, bank::Bank, patterns::Pattern, rules::Rule, store::Store, tags};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const FORMAT: &str = "bahi-backup";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FILE_NAME: &str = "bahi_backup.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,12 +33,12 @@ pub struct Backup {
     /// Every category, so an empty one survives a restore.
     #[serde(default)]
     pub categories: Vec<String>,
+    /// Patterns in match order.
     #[serde(default)]
-    pub patterns: Vec<PatternData>,
-    /// Older backups only: a tag with a regex of its own. A restore turns each into a tag on a
-    /// pattern. A new backup never writes this.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tag_rules: Vec<TagRuleData>,
+    pub pattern_groups: Vec<GroupData>,
+    /// Rules in the order they run.
+    #[serde(default)]
+    pub rules: Vec<RuleData>,
     #[serde(default)]
     pub tag_colors: Vec<TagColorData>,
 }
@@ -75,32 +80,47 @@ pub struct TxnData {
     pub balance: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merchant: Option<String>,
+    /// None is Uncategorized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    /// Tags added by hand. A restore brings them back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// Tags that tag rules gave the row. A restore ignores them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub auto_tags: Vec<String>,
+    /// The user changed the category or tags by hand. A restore brings back the category and
+    /// tags of such a row. Other rows are sorted by the rules.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PatternData {
-    pub merchant: String,
-    /// Empty for a pattern that only adds tags.
-    #[serde(default)]
+pub struct GroupData {
+    pub label: String,
+    pub regexes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleData {
+    /// The labels of the patterns. An earlier file wrote one label as `pattern`.
+    #[serde(alias = "pattern", deserialize_with = "one_or_many")]
+    pub patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
-    pub regex: String,
-    /// Tags the pattern adds to the rows it matches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TagRuleData {
-    pub tag: String,
-    pub regex: String,
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Labels::deserialize(d)? {
+        Labels::One(s) => vec![s],
+        Labels::Many(v) => v,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,10 +136,39 @@ pub struct Restored {
     pub added: usize,
     pub skipped: usize,
     pub patterns_added: usize,
-    pub tag_rules_added: usize,
+    pub rules_added: usize,
     pub tags_added: usize,
     pub tag_colors_added: usize,
     pub categories_added: usize,
+}
+
+/// Patterns and rules as the file writes them: a rule names its pattern by label.
+pub fn groups_and_rules(patterns: &[Pattern], rules: &[Rule]) -> (Vec<GroupData>, Vec<RuleData>) {
+    let groups = patterns
+        .iter()
+        .map(|p| GroupData {
+            label: p.label.clone(),
+            regexes: p.regexes.clone(),
+        })
+        .collect();
+    let rules = rules
+        .iter()
+        .filter_map(|r| {
+            let labels: Vec<String> = r
+                .patterns
+                .iter()
+                .filter_map(|id| patterns.iter().find(|p| p.id == *id))
+                .map(|p| p.label.clone())
+                .collect();
+            (!labels.is_empty()).then(|| RuleData {
+                patterns: labels,
+                filter: r.filter.clone(),
+                category: r.category.clone(),
+                tags: r.tags.clone(),
+            })
+        })
+        .collect();
+    (groups, rules)
 }
 
 impl Backup {
@@ -131,8 +180,8 @@ impl Backup {
             summary: None,
             accounts: vec![],
             categories: vec![],
-            patterns: vec![],
-            tag_rules: vec![],
+            pattern_groups: vec![],
+            rules: vec![],
             tag_colors: vec![],
         }
     }
@@ -146,9 +195,15 @@ impl Backup {
         if b.format != FORMAT {
             return Err(format!("not a Bahi backup (format \"{}\")", b.format));
         }
+        if b.version < VERSION {
+            return Err(format!(
+                "this backup is version {}, from an older Bahi. This Bahi reads version {VERSION}.",
+                b.version
+            ));
+        }
         if b.version > VERSION {
             return Err(format!(
-                "this backup is version {}. This Bahi reads up to version {VERSION}. Update Bahi.",
+                "this backup is version {}. This Bahi reads version {VERSION}. Update Bahi.",
                 b.version
             ));
         }
@@ -157,26 +212,25 @@ impl Backup {
 }
 
 impl Store {
-    /// Every account with its rows, and the user's own patterns.
+    /// Every account with its rows, and the patterns and rules.
     pub fn backup(&self, today: NaiveDate) -> Result<Backup, String> {
         let e = |e: rusqlite::Error| e.to_string();
         let mut b = Backup::new(today);
-        let manual = self.manual_tags().map_err(e)?;
+        let rows = self.stored_rows().map_err(e)?;
         for a in self.accounts().map_err(e)? {
-            let transactions = self
-                .txns_with_ids(a.id)
-                .map_err(e)?
-                .into_iter()
-                .map(|(id, t)| TxnData {
-                    date: t.date.to_string(),
-                    narration: t.narration,
-                    reference: t.reference,
-                    amount: t.amount,
-                    balance: t.balance,
+            let transactions = rows
+                .iter()
+                .filter(|r| r.account_id == a.id)
+                .map(|r| TxnData {
+                    date: r.txn.date.to_string(),
+                    narration: r.txn.narration.clone(),
+                    reference: r.txn.reference.clone(),
+                    amount: r.txn.amount,
+                    balance: r.txn.balance,
                     merchant: None,
-                    category: None,
-                    tags: manual.get(&id).cloned().unwrap_or_default(),
-                    auto_tags: vec![],
+                    category: r.category.clone(),
+                    tags: r.tags.clone(),
+                    edited: r.edited,
                 })
                 .collect();
             b.accounts.push(AccountData {
@@ -187,24 +241,14 @@ impl Store {
                 transactions,
             });
         }
-        let links = self.pattern_tags().map_err(e)?;
         b.categories = self
             .categories()
             .map_err(e)?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        b.patterns = self
-            .patterns()
-            .map_err(e)?
-            .into_iter()
-            .map(|p| PatternData {
-                tags: links.get(&p.id).cloned().unwrap_or_default(),
-                merchant: p.merchant,
-                category: p.category,
-                regex: p.regex,
-            })
-            .collect();
+        (b.pattern_groups, b.rules) =
+            groups_and_rules(&self.patterns().map_err(e)?, &self.rules().map_err(e)?);
         let mut colors: Vec<TagColorData> = self
             .tag_colors()
             .map_err(e)?
@@ -216,31 +260,12 @@ impl Store {
         Ok(b)
     }
 
-    /// Add `tags` to the tags a pattern already has. Returns how many were new.
-    fn link_tags(
-        &self,
-        id: i64,
-        tags: &[String],
-        links: &mut std::collections::HashMap<i64, Vec<String>>,
-    ) -> Result<usize, String> {
-        let have = links.entry(id).or_default();
-        let new: Vec<String> = tags
-            .iter()
-            .filter_map(|t| crate::tags::normalize(t))
-            .filter(|t| !have.contains(t))
-            .collect();
-        if new.is_empty() {
-            return Ok(0);
-        }
-        have.extend(new.iter().cloned());
-        self.set_pattern_tags(id, have)?;
-        Ok(new.len())
-    }
-
-    /// Add what the backup holds. Rows and patterns already stored are skipped. A label is set
-    /// only when the account has none yet. The whole backup is checked before anything is written.
+    /// Add what the backup holds. Rows, patterns and rules already stored are skipped. A label is
+    /// set only when the account has none yet. The whole backup is checked before anything is
+    /// written.
     pub fn restore(&mut self, b: &Backup) -> Result<Restored, String> {
         let e = |e: rusqlite::Error| e.to_string();
+        let bad_tag = |t: &str| format!("bad tag \"{t}\" in the backup");
         // Check everything first, so a bad file changes nothing.
         let mut parsed = Vec::new();
         for a in &b.accounts {
@@ -250,6 +275,9 @@ impl Store {
             for t in &a.transactions {
                 let date = NaiveDate::parse_from_str(&t.date, "%Y-%m-%d")
                     .map_err(|_| format!("bad date \"{}\" in the backup", t.date))?;
+                for tag in &t.tags {
+                    tags::normalize(tag).ok_or_else(|| bad_tag(tag))?;
+                }
                 txns.push(Txn {
                     date,
                     narration: t.narration.clone(),
@@ -260,144 +288,184 @@ impl Store {
             }
             parsed.push((bank, a, txns));
         }
-        for p in &b.patterns {
-            crate::patterns::validate(&p.regex)
-                .map_err(|m| format!("bad pattern \"{}\": {m}", p.merchant))?;
-            for t in &p.tags {
-                crate::tags::normalize(t)
-                    .ok_or_else(|| format!("bad tag \"{t}\" in the backup"))?;
+        let (groups, rules) = (&b.pattern_groups, &b.rules);
+        let mut labels: HashSet<String> = self
+            .patterns()
+            .map_err(e)?
+            .into_iter()
+            .map(|p| p.label.to_lowercase())
+            .collect();
+        for g in groups {
+            if g.label.trim().is_empty() {
+                return Err("a pattern in the backup has no label".into());
+            }
+            labels.insert(
+                g.label
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+            );
+            for r in &g.regexes {
+                crate::patterns::validate(r)
+                    .map_err(|m| format!("bad pattern \"{}\": {m}", g.label))?;
             }
         }
-
-        for a in &b.accounts {
-            for t in a.transactions.iter().flat_map(|t| &t.tags) {
-                crate::tags::normalize(t)
-                    .ok_or_else(|| format!("bad tag \"{t}\" in the backup"))?;
+        for r in rules {
+            crate::filter::RuleFilter::parse(&r.filter)
+                .map_err(|m| format!("bad rule filter \"{}\": {m}", r.filter))?;
+            for t in &r.tags {
+                tags::normalize(t).ok_or_else(|| bad_tag(t))?;
+            }
+            for label in &r.patterns {
+                let key = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !labels.contains(&key.to_lowercase()) {
+                    return Err(format!(
+                        "a rule in the backup needs the pattern \"{label}\""
+                    ));
+                }
+            }
+            if r.category.trim().is_empty() && r.tags.is_empty() {
+                return Err(format!(
+                    "the rule for \"{}\" has no category and no tags",
+                    r.patterns.join(" or ")
+                ));
             }
         }
-        for r in &b.tag_rules {
-            crate::tags::normalize(&r.tag)
-                .ok_or_else(|| format!("bad tag \"{}\" in the backup", r.tag))?;
-            crate::patterns::validate(&r.regex)
-                .map_err(|m| format!("bad tag rule \"{}\": {m}", r.tag))?;
-        }
-
         for c in &b.tag_colors {
-            crate::tags::normalize(&c.tag)
-                .ok_or_else(|| format!("bad tag \"{}\" in the backup", c.tag))?;
-            crate::tags::parse_color(&c.color)
+            tags::normalize(&c.tag).ok_or_else(|| bad_tag(&c.tag))?;
+            tags::parse_color(&c.color)
                 .ok_or_else(|| format!("bad color \"{}\" in the backup", c.color))?;
         }
 
-        let mut out = Restored::default();
-        // A color the user already chose here is kept.
-        let have = self.tag_colors().map_err(e)?;
-        for c in &b.tag_colors {
-            let tag = crate::tags::normalize(&c.tag).unwrap_or_default();
-            if !have.contains_key(&tag) {
-                self.set_tag_color(&tag, &c.color)?;
-                out.tag_colors_added += 1;
-            }
-        }
-        for (bank, a, txns) in parsed {
-            let (opening, closing) = match (txns.first(), txns.last()) {
-                (Some(f), Some(l)) => (f.balance - f.amount, l.balance),
-                _ => (0, 0),
-            };
-            let s = Statement {
-                customer_id: a.customer_id.clone(),
-                account_no: a.account_no.clone(),
-                opening,
-                closing,
-                txns,
-            };
-            let r = self.import(bank, &s, "backup").map_err(e)?;
-            // Tags go by the same key `import` used: date, amount, balance and the repeat count.
-            let mut seen: std::collections::HashMap<(NaiveDate, i64, i64), i64> =
-                Default::default();
-            for (t, data) in s.txns.iter().zip(&a.transactions) {
-                let nth = seen
-                    .entry((t.date, t.amount, t.balance))
-                    .and_modify(|n| *n += 1)
-                    .or_insert(0);
-                if data.tags.is_empty() {
-                    continue;
+        {
+            let s = &mut *self;
+            let mut out = Restored::default();
+            // A color the user already chose here is kept.
+            let have = s.tag_colors().map_err(e)?;
+            for c in &b.tag_colors {
+                let tag = tags::normalize(&c.tag).unwrap_or_default();
+                if !have.contains_key(&tag) {
+                    s.set_tag_color(&tag, &c.color)?;
+                    out.tag_colors_added += 1;
                 }
-                if let Some(id) = self.find_txn(r.account_id, t, *nth).map_err(e)? {
-                    let have = self
-                        .manual_tags()
-                        .map_err(e)?
-                        .remove(&id)
-                        .unwrap_or_default();
-                    for tag in &data.tags {
-                        let tag = crate::tags::normalize(tag).unwrap_or_default();
-                        if !have.contains(&tag) {
-                            self.add_tag(id, &tag)?;
-                            out.tags_added += 1;
+            }
+            for name in &b.categories {
+                if !name.trim().is_empty() && s.add_category(name).is_ok() {
+                    out.categories_added += 1;
+                }
+            }
+            // Patterns, then rules, so the rows that come next are sorted at once.
+            for g in groups {
+                match s.find_pattern(&g.label).map_err(e)? {
+                    Some(id) => {
+                        let have = s
+                            .patterns()
+                            .map_err(e)?
+                            .into_iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.regexes)
+                            .unwrap_or_default();
+                        for r in g.regexes.iter().filter(|r| !have.contains(r)) {
+                            s.add_regex(id, r)?;
+                            out.patterns_added += 1;
                         }
+                    }
+                    None => {
+                        s.add_pattern(&g.label, &g.regexes)?;
+                        out.patterns_added += 1;
                     }
                 }
             }
-            out.accounts += 1;
-            out.added += r.added;
-            out.skipped += r.skipped;
-            if !a.label.is_empty() {
-                let current = self
-                    .accounts()
-                    .map_err(e)?
-                    .into_iter()
-                    .find(|x| x.id == r.account_id)
-                    .map(|x| x.label)
-                    .unwrap_or_default();
-                if current.is_empty() {
-                    self.set_label(r.account_id, &a.label).map_err(e)?;
+            for r in rules {
+                let mut patterns = Vec::new();
+                for label in &r.patterns {
+                    patterns.push(s.find_pattern(label).map_err(e)?.ok_or_else(|| {
+                        format!("a rule in the backup needs the pattern \"{label}\"")
+                    })?);
+                }
+                let mut want: Vec<String> =
+                    r.tags.iter().filter_map(|t| tags::normalize(t)).collect();
+                want.sort();
+                want.dedup();
+                let exists = s.rules().map_err(e)?.into_iter().any(|x| {
+                    x.patterns == patterns
+                        && x.filter == r.filter.trim()
+                        && x.category == r.category.trim()
+                        && x.tags == want
+                });
+                if !exists {
+                    s.add_rule(&patterns, &r.filter, &r.category, &want)?;
+                    out.rules_added += 1;
                 }
             }
-        }
-        for name in &b.categories {
-            if !name.trim().is_empty() && self.add_category(name).is_ok() {
-                out.categories_added += 1;
+            for (bank, a, txns) in parsed {
+                let (opening, closing) = match (txns.first(), txns.last()) {
+                    (Some(f), Some(l)) => (f.balance - f.amount, l.balance),
+                    _ => (0, 0),
+                };
+                let st = Statement {
+                    customer_id: a.customer_id.clone(),
+                    account_no: a.account_no.clone(),
+                    opening,
+                    closing,
+                    txns,
+                };
+                let r = s.import(bank, &st, "backup").map_err(e)?;
+                // Hand edits go by the same key `import` used: date, amount, balance and the
+                // repeat count.
+                let mut seen: std::collections::HashMap<(NaiveDate, i64, i64), i64> =
+                    Default::default();
+                let stored = s.stored_rows().map_err(e)?;
+                for (t, data) in st.txns.iter().zip(&a.transactions) {
+                    let nth = seen
+                        .entry((t.date, t.amount, t.balance))
+                        .and_modify(|n| *n += 1)
+                        .or_insert(0);
+                    if !data.edited {
+                        continue;
+                    }
+                    let Some(id) = s.find_txn(r.account_id, t, *nth).map_err(e)? else {
+                        continue;
+                    };
+                    let Some(row) = stored.iter().find(|x| x.id == id) else {
+                        continue;
+                    };
+                    if !row.edited {
+                        s.set_txn_category(id, data.category.as_deref())?;
+                    }
+                    for tag in &data.tags {
+                        let tag = tags::normalize(tag).unwrap_or_default();
+                        if !row.tags.contains(&tag) {
+                            s.add_tag(id, &tag)?;
+                            out.tags_added += 1;
+                        }
+                    }
+                    if !row.edited {
+                        // Tags the row has from rules but the backup lacks are removed.
+                        for tag in row.tags.iter().filter(|t| !data.tags.contains(t)) {
+                            s.remove_tag(id, tag).map_err(e)?;
+                        }
+                    }
+                }
+                out.accounts += 1;
+                out.added += r.added;
+                out.skipped += r.skipped;
+                if !a.label.is_empty() {
+                    let current = s
+                        .accounts()
+                        .map_err(e)?
+                        .into_iter()
+                        .find(|x| x.id == r.account_id)
+                        .map(|x| x.label)
+                        .unwrap_or_default();
+                    if current.is_empty() {
+                        s.set_label(r.account_id, &a.label).map_err(e)?;
+                    }
+                }
             }
+            Ok(out)
         }
-        let mut have = self.patterns().map_err(e)?;
-        let mut links = self.pattern_tags().map_err(e)?;
-        for p in &b.patterns {
-            let found = have
-                .iter()
-                .find(|h| {
-                    h.merchant == p.merchant && h.category == p.category && h.regex == p.regex
-                })
-                .map(|h| h.id);
-            let id = match found {
-                Some(id) => id,
-                None => {
-                    let id = self
-                        .add_pattern(&p.merchant, &p.category, &p.regex)
-                        .map_err(|e| format!("{e:?}"))?;
-                    out.patterns_added += 1;
-                    have = self.patterns().map_err(e)?;
-                    id
-                }
-            };
-            out.tag_rules_added += self.link_tags(id, &p.tags, &mut links)?;
-        }
-        // Older backups: a tag with its own regex becomes a tag on a pattern.
-        for r in &b.tag_rules {
-            let found = have.iter().find(|h| h.regex == r.regex).map(|h| h.id);
-            let id = match found {
-                Some(id) => id,
-                None => {
-                    let id = self
-                        .add_pattern(&r.tag, "", &r.regex)
-                        .map_err(|e| format!("{e:?}"))?;
-                    out.patterns_added += 1;
-                    have = self.patterns().map_err(e)?;
-                    id
-                }
-            };
-            out.tag_rules_added += self.link_tags(id, std::slice::from_ref(&r.tag), &mut links)?;
-        }
-        Ok(out)
     }
 }
 
@@ -435,9 +503,12 @@ mod tests {
         s.import(Bank::Axis, &st, "x.pdf").unwrap();
         let id = s.accounts().unwrap()[0].id;
         s.set_label(id, "Salary").unwrap();
-        s.add_pattern("Mine", "Fun", "MINE\\d+").unwrap();
-        let lunch = s.add_pattern("Lunch", "", "LUNCHSPOT").unwrap();
-        s.set_pattern_tags(lunch, &["Team Lunch".to_string()])
+        let mine = s.add_pattern("Mine", &["MINE\\d+".to_string()]).unwrap();
+        s.add_rule(&[mine], "-amt:>100", "Fun", &[]).unwrap();
+        let lunch = s
+            .add_pattern("Lunch", &["LUNCHSPOT".to_string(), "LUNCH2".to_string()])
+            .unwrap();
+        s.add_rule(&[lunch], "", "", &["Team Lunch".to_string()])
             .unwrap();
         s.set_tag_color("Team Lunch", "#f4623a").unwrap();
         let ids = s.txns_with_ids(id).unwrap();
@@ -454,8 +525,14 @@ mod tests {
         let mut fresh = Store::in_memory().unwrap();
         let r = fresh.restore(&b).unwrap();
         assert_eq!(
-            (r.accounts, r.added, r.skipped, r.patterns_added),
-            (1, 5, 0, 2)
+            (
+                r.accounts,
+                r.added,
+                r.skipped,
+                r.patterns_added,
+                r.rules_added
+            ),
+            (1, 5, 0, 2, 2)
         );
         let again = fresh.backup(d(9)).unwrap();
         assert_eq!(again, b);
@@ -469,23 +546,48 @@ mod tests {
         s.restore(&b).unwrap();
         let r = s.restore(&b).unwrap();
         assert_eq!((r.added, r.skipped, r.patterns_added), (0, 5, 0));
-        assert_eq!(
-            (r.tag_rules_added, r.tags_added, r.tag_colors_added),
-            (0, 0, 0)
-        );
+        assert_eq!((r.rules_added, r.tags_added, r.tag_colors_added), (0, 0, 0));
+    }
+
+    #[test]
+    fn hand_edits_survive_a_round_trip_and_rules_sort_the_rest() {
+        let s = sample();
+        let id = s.accounts().unwrap()[0].id;
+        let rows = s.txns_with_ids(id).unwrap();
+        s.set_txn_category(rows[1].0, Some("Gifts")).unwrap();
+        let b = s.backup(d(9)).unwrap();
+        let mut fresh = Store::in_memory().unwrap();
+        fresh.restore(&b).unwrap();
+        let got = fresh.stored_rows().unwrap();
+        assert_eq!(got[1].category.as_deref(), Some("Gifts"));
+        assert!(got[1].edited && !got[0].edited);
+        // "UPI/SWIGGY ..." is sorted by the built-in rule on the fresh store, not copied.
+        assert_eq!(got[0].category.as_deref(), Some("Food"));
+        assert_eq!(fresh.backup(d(9)).unwrap(), b);
     }
 
     #[test]
     fn bad_files_are_refused_and_change_nothing() {
         assert!(Backup::from_toml("hello = 1").is_err());
+        assert!(
+            Backup::from_toml("format = \"bahi-backup\"\nversion = 1\ncreated = \"x\"").is_err()
+        );
         assert!(Backup::from_toml("format = \"other\"\nversion = 1\ncreated = \"x\"").is_err());
         assert!(
             Backup::from_toml("format = \"bahi-backup\"\nversion = 99\ncreated = \"x\"").is_err()
         );
         let mut b = sample().backup(d(9)).unwrap();
-        b.patterns[0].regex = "(".into();
+        b.pattern_groups[0].regexes[0] = "(".into();
         let mut s = Store::in_memory().unwrap();
         assert!(s.restore(&b).is_err());
         assert!(s.accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rule_reads_one_label_or_a_list() {
+        let one: RuleData = toml::from_str("pattern = \"Cafe\"\ncategory = \"Food\"").unwrap();
+        assert_eq!(one.patterns, ["Cafe"]);
+        let many: RuleData = toml::from_str("patterns = [\"Cafe\", \"Bar\"]").unwrap();
+        assert_eq!(many.patterns, ["Cafe", "Bar"]);
     }
 }

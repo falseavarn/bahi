@@ -88,8 +88,8 @@ impl App {
                 (
                     true,
                     format!(
-                        "Restored {} accounts. Added {} rows ({} were already here) and {} patterns.",
-                        r.accounts, r.added, r.skipped, r.patterns_added
+                        "Restored {} accounts. Added {} rows ({} were already here), {} patterns and {} rules.",
+                        r.accounts, r.added, r.skipped, r.patterns_added, r.rules_added
                     ),
                 )
             }
@@ -102,7 +102,7 @@ impl App {
     fn save(&self, ctx: &egui::Context, kind: Kind) {
         let (name, label, ext) = kind.file();
         let msg = self.export.message.clone();
-        let (accounts, txs, patterns, pattern_tags, categories) = (
+        let (accounts, txs, patterns, rules, categories) = (
             self.data
                 .accounts
                 .iter()
@@ -110,14 +110,13 @@ impl App {
                 .collect::<Vec<_>>(),
             self.data.txs.clone(),
             self.data.patterns.clone(),
-            self.data.pattern_tags.clone(),
+            self.data.rules.clone(),
             self.data
                 .categories
                 .iter()
                 .map(|c| c.0.clone())
                 .collect::<Vec<_>>(),
         );
-        let tag_rules = self.data.tag_rules.clone();
         let tag_colors = self.data.tag_colors.clone();
         let (account, exclude) = (self.account, self.options().exclude);
         let range = self.export.year.and_then(|y| {
@@ -139,9 +138,8 @@ impl App {
                 accounts: &accounts,
                 txs: &txs,
                 patterns: &patterns,
-                pattern_tags: &pattern_tags,
+                rules: &rules,
                 categories: &categories,
-                tag_rules: &tag_rules,
                 tag_colors: &tag_colors,
                 exclude,
                 account,

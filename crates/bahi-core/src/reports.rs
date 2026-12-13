@@ -8,7 +8,7 @@
 //! Projections need `as_of`: the last day the data covers. Pass the last statement date, not
 //! today's date, or the current month looks empty.
 
-use crate::{Txn, patterns::Categorizer};
+use crate::{Txn, rules::Sorter};
 use chrono::{Datelike, Duration, NaiveDate};
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,15 +22,15 @@ pub struct Row {
     pub merchant: Option<String>,
 }
 
-pub fn rows(txns: &[Txn], c: &Categorizer) -> Vec<Row> {
+pub fn rows(txns: &[Txn], s: &Sorter) -> Vec<Row> {
     txns.iter()
         .map(|t| {
-            let p = c.categorize(&t.narration);
+            let r = s.sort(t);
             Row {
                 date: t.date,
                 amount: t.amount,
-                category: p.map(|p| p.category.clone()),
-                merchant: p.map(|p| p.merchant.clone()),
+                category: r.category,
+                merchant: r.merchant,
             }
         })
         .collect()
@@ -586,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_apply_the_categorizer() {
+    fn rows_apply_the_rules() {
         let t = Txn {
             date: d(2026, 1, 1),
             narration: "UPI-SWIGGY-X".into(),
@@ -594,7 +594,7 @@ mod tests {
             amount: -100,
             balance: 0,
         };
-        let r = rows(&[t], &Categorizer::new(&[]).unwrap());
+        let r = rows(&[t], &Sorter::builtin());
         assert_eq!(r[0].category.as_deref(), Some("Food"));
     }
 }

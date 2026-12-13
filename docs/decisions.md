@@ -326,3 +326,49 @@ Reason: the founder did not see SIPs, family transfers and unlabelled subscripti
 Decision: a row with no merchant is grouped by `narration_name` (its first three letter-only words, without transfer words, digits or UPI handles). The screen counts every category, so it has no Count transfers box. A series in the "Transfers" category needs only a rhythm, not a steady amount. If one name fails as a whole, `detect` tries each amount band (a step of more than 25% starts a new band) and labels the series "Name (amount)". A Category column shows what is not yet categorized.
 Rejected: keeping the Transfers exclusion with a box on the screen (the founder would have to know to tick it).
 Limits: a person paid monthly (rent) shows as a recurring charge. Two payments to one name on one day are added together. Only made-up data was checked.
+
+## 2026-12-13: A row stores its category and tags, and rules fill them
+
+Reason: the founder wants one category and many tags on each transaction, rules with conditions, and hand changes that rules do not undo.
+Decision: a pattern is a label with regexes and only names the merchant. A rule needs a pattern, can have a condition (amount, type, narration, date), and gives a category and tags. The first rule with a category wins, and all rules add tags. User rules run before built-in rules. A row that the user changed is `edited`, and rules skip it unless the user asks for all rows.
+Rejected: the category on the pattern (no conditions possible). The last rule wins (the founder chose the first). A rank number on each rule (order in the list is enough).
+Replaces: the model where the category was worked out on each load.
+
+## 2026-12-13: Rules are a tab on the Categories screen
+
+Reason: the founder chose a tab over a new screen.
+Decision: tabs Categories, Patterns, Rules and Tags. Unclassified is a view inside Patterns and asks only for a merchant name. "Only mine" hides the built-in patterns and rules.
+
+## 2026-12-13: No migration of older data
+
+Reason: the founder said to forget migrations, to clear all user data, and to add the data again.
+Decision: `migrate.rs` and the version 0 and 1 backup readers are deleted. `Store::open` refuses an older database and does not change it. A version 1 backup is refused. The live `bahi.db` was deleted. Two older copies stay in the data folder.
+Rejected: a move of the old data to schema version 2 (built and tested, then removed).
+
+## 2026-12-13: Screen tests draw frames without a window
+
+Reason: the click paths and keyboard paths had no check, and input cannot be sent to the real window from a script.
+Decision: the body of `App::ui` is `App::draw`. `patterns/ui_tests.rs` runs it in an `egui::Context` at the smallest window size, finds a button by its text, and sends pointer and key events.
+Rejected: a new test dependency (`egui_kittest`). The test harness is about 100 lines.
+
+## 2026-12-13: A form button that is not ready is a plain button
+
+Reason: the faded Ember fill made the dark label unreadable.
+Decision: `theme::submit_button` gives the primary look only when the form is ready.
+
+## 2026-12-13: A rule takes a list of patterns
+
+Reason: the founder wants more than one pattern on a rule, in one attribute, with no new table.
+Decision: `rules.patterns` is a JSON array of pattern ids and replaces `group_id`. A row must match one of the patterns. `Store::open` copies an existing `rules` table to the new form and keeps the rules and tags. A backup writes `patterns` as a list of labels and still reads the old `pattern` key.
+Rejected: a `rule_patterns` table (the founder refused a new table). A second column for the other patterns (two places for one list). Labels in the array (a new name would then change every rule).
+
+## 2026-12-13: Combine patterns in an edit mode
+
+Reason: the founder wants to put patterns together.
+Decision: "Edit" on the Patterns tab gives each row a tick box. `Store::combine_patterns` joins the regexes under one name, moves the rules to it and removes duplicate rules. The app asks first, because there is no undo.
+Rejected: drag and drop (harder to use with a keyboard).
+
+## 2026-12-13: A rule form saves nothing before the rule
+
+Reason: a typed category or tag was stored at once, also when the user closed the dialog.
+Decision: the pickers only fill the form. The new pattern, category, tags and rule are saved in one step (`Store::atomic`).

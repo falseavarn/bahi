@@ -71,7 +71,7 @@ fn jobs(app: &mut App, ui: &mut egui::Ui) {
                     let wrong = matches!(job.state, JobState::WrongPassword);
                     ui.label(RichText::new(if wrong { "Wrong password" } else { "Needs a password" }).color(theme::WARN));
                     let edit = ui.add(fastframe_ui::Input::new(&mut job.password).password().placeholder("Password").width(160.0));
-                    let go = ui.add_enabled(!job.password.is_empty(), theme::primary_button("Open")).clicked();
+                    let go = ui.add_enabled(!job.password.is_empty(), theme::submit_button(!job.password.is_empty(), "Open")).clicked();
                     if go || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !job.password.is_empty()) {
                         retry = Some(job.id);
                     }

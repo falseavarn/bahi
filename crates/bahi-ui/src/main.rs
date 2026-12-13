@@ -239,12 +239,10 @@ impl App {
         self.saving = true;
         let (tx, ctx, path) = (self.save_tx.clone(), ctx.clone(), self.db_path.clone());
         std::thread::spawn(move || {
-            let result = Store::open(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    s.apply_edits(&edits)?;
-                    Data::load(&s)
-                });
+            let result = Store::open(&path).map_err(|e| e.to_string()).and_then(|s| {
+                s.apply_edits(&edits)?;
+                Data::load(&s)
+            });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -372,6 +370,13 @@ fn read_statement(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    /// One frame of the whole app. The UI tests call it without a window.
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.finish_jobs();
         self.finish_saves();
@@ -432,6 +437,26 @@ impl eframe::App for App {
                 Screen::Accounts => accounts::show(self, ui),
             }
         });
+        keep_lists_above_dialogs(&ctx);
+    }
+}
+
+/// A press on a dialog raises it above its own open lists. A dialog covers the whole window, so
+/// every smaller layer of the same order is a list or a picker and goes back above the dialog.
+fn keep_lists_above_dialogs(ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let (dialog, lists) = ctx.memory(|m| {
+        let lists: Vec<egui::LayerId> = m
+            .layer_ids()
+            .filter(|l| l.order == egui::Order::Foreground)
+            .filter(|l| m.area_rect(l.id).is_some_and(|r| !r.contains_rect(screen)))
+            .collect();
+        (m.top_modal_layer(), lists)
+    });
+    if let Some(dialog) = dialog {
+        for list in lists {
+            ctx.set_sublayer(dialog, list);
+        }
     }
 }
 
@@ -441,7 +466,16 @@ impl App {
             return;
         };
         *frames += 1;
-        if *frames == 10 {
+        // Dev only: `BAHI_SIZE=960x600` sets the window size before the frame is saved.
+        if *frames == 2
+            && let Ok(size) = std::env::var("BAHI_SIZE")
+            && let Some((w, h)) = size.split_once('x')
+            && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        }
+        // Late enough for a dialog to finish fading in.
+        if *frames == 45 {
             let path = path.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                 egui::ScreenshotCallback::new(move |image| {

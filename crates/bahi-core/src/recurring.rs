@@ -17,7 +17,12 @@ pub enum Cadence {
 }
 
 impl Cadence {
-    pub const ALL: [Cadence; 4] = [Cadence::Daily, Cadence::Weekly, Cadence::Monthly, Cadence::Quarterly];
+    pub const ALL: [Cadence; 4] = [
+        Cadence::Daily,
+        Cadence::Weekly,
+        Cadence::Monthly,
+        Cadence::Quarterly,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,7 +34,9 @@ impl Cadence {
     }
 
     pub fn parse(s: &str) -> Option<Cadence> {
-        Cadence::ALL.into_iter().find(|c| c.name().eq_ignore_ascii_case(s.trim()))
+        Cadence::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(s.trim()))
     }
 
     /// Payments in a month, times 100.
@@ -124,8 +131,8 @@ fn classify(dates: &[NaiveDate]) -> Option<Cadence> {
 
 /// Words that start many narrations and say how the money moved, not who got it.
 const NOISE: [&str; 22] = [
-    "UPI", "NEFT", "IMPS", "RTGS", "ACH", "ECS", "NACH", "POS", "ATM", "TXN", "REF", "PAYMENT", "PAY", "TO", "FROM", "BY",
-    "DR", "CR", "DEBIT", "AUTOPAY", "MANDATE", "BILL",
+    "UPI", "NEFT", "IMPS", "RTGS", "ACH", "ECS", "NACH", "POS", "ATM", "TXN", "REF", "PAYMENT",
+    "PAY", "TO", "FROM", "BY", "DR", "CR", "DEBIT", "AUTOPAY", "MANDATE", "BILL",
 ];
 
 /// A name for a narration that no pattern matched: its first three words that are letters only,
@@ -160,7 +167,9 @@ pub fn narration_name(narration: &str) -> Option<String> {
             .iter()
             .map(|w| {
                 let mut c = w.chars();
-                c.next().map(|f| f.to_string() + &c.as_str().to_lowercase()).unwrap_or_default()
+                c.next()
+                    .map(|f| f.to_string() + &c.as_str().to_lowercase())
+                    .unwrap_or_default()
             })
             .collect::<Vec<_>>()
             .join(" "),
@@ -170,7 +179,11 @@ pub fn narration_name(narration: &str) -> Option<String> {
 /// Whole rupees, or with paise when there are any: "10,000" or "75.50". No grouping, no symbol.
 fn rupees(paise: i64) -> String {
     let (r, p) = (paise / 100, paise % 100);
-    if p == 0 { format!("\u{20B9}{r}") } else { format!("\u{20B9}{r}.{p:02}") }
+    if p == 0 {
+        format!("\u{20B9}{r}")
+    } else {
+        format!("\u{20B9}{r}.{p:02}")
+    }
 }
 
 /// The series for one name and its payment days, if the days keep a rhythm.
@@ -188,7 +201,11 @@ fn series_of(
     let (lo, hi) = (amounts[0], amounts[amounts.len() - 1]);
     // A bill may change from month to month. A daily or weekly charge that swings is just shopping.
     // A transfer (an SIP, money to family) is sent on a rhythm in any amount, so only the rhythm counts.
-    let spread = if matches!(cadence, Cadence::Daily | Cadence::Weekly) { 125 } else { 250 };
+    let spread = if matches!(cadence, Cadence::Daily | Cadence::Weekly) {
+        125
+    } else {
+        250
+    };
     if category.as_deref() != Some("Transfers") && hi * 100 > lo * spread {
         return None;
     }
@@ -238,7 +255,10 @@ pub fn detect(rows: &[(Row, String)], o: &Options, as_of: NaiveDate) -> Vec<Seri
     }
     let mut out = Vec::new();
     for (merchant, (named, days, cats)) in by {
-        let category = cats.into_iter().max_by_key(|(c, n)| (*n, *c)).map(|(c, _)| c.to_string());
+        let category = cats
+            .into_iter()
+            .max_by_key(|(c, n)| (*n, *c))
+            .map(|(c, _)| c.to_string());
         if let Some(sr) = series_of(&merchant, named, &days, category.clone(), as_of) {
             out.push(sr);
             continue;
@@ -265,7 +285,11 @@ pub fn detect(rows: &[(Row, String)], o: &Options, as_of: NaiveDate) -> Vec<Seri
             }
         }
     }
-    out.sort_by(|a, b| b.per_month().cmp(&a.per_month()).then(a.merchant.cmp(&b.merchant)));
+    out.sort_by(|a, b| {
+        b.per_month()
+            .cmp(&a.per_month())
+            .then(a.merchant.cmp(&b.merchant))
+    });
     out
 }
 
@@ -282,7 +306,12 @@ pub enum RuleField {
 }
 
 impl RuleField {
-    pub const ALL: [RuleField; 4] = [RuleField::Merchant, RuleField::Category, RuleField::Cadence, RuleField::AmountOver];
+    pub const ALL: [RuleField; 4] = [
+        RuleField::Merchant,
+        RuleField::Category,
+        RuleField::Cadence,
+        RuleField::AmountOver,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -327,7 +356,9 @@ pub fn rupees_to_paise(s: &str) -> Option<i64> {
 pub fn check_rule_value(field: RuleField, value: &str) -> Result<String, String> {
     let v = value.trim();
     match field {
-        RuleField::Merchant | RuleField::Category if v.is_empty() => Err("Type some text to match.".into()),
+        RuleField::Merchant | RuleField::Category if v.is_empty() => {
+            Err("Type some text to match.".into())
+        }
         RuleField::Cadence => Cadence::parse(v)
             .map(|c| c.name().to_string())
             .ok_or_else(|| "Choose Daily, Weekly, Monthly or Quarterly.".into()),
@@ -341,8 +372,14 @@ pub fn check_rule_value(field: RuleField, value: &str) -> Result<String, String>
 impl Rule {
     pub fn matches(&self, s: &Series) -> bool {
         match self.field {
-            RuleField::Merchant => s.merchant.to_lowercase().contains(&self.value.to_lowercase()),
-            RuleField::Category => s.category.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&self.value)),
+            RuleField::Merchant => s
+                .merchant
+                .to_lowercase()
+                .contains(&self.value.to_lowercase()),
+            RuleField::Category => s
+                .category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&self.value)),
             RuleField::Cadence => Cadence::parse(&self.value) == Some(s.cadence),
             RuleField::AmountOver => rupees_to_paise(&self.value).is_some_and(|p| s.amount >= p),
         }
@@ -351,11 +388,18 @@ impl Rule {
 
 /// The group of a series: the one picked by hand, else the first matching rule. The flag is true
 /// when a rule chose it. `None` means ungrouped.
-pub fn group_of(s: &Series, by_hand: &HashMap<String, String>, rules: &[Rule]) -> Option<(String, bool)> {
+pub fn group_of(
+    s: &Series,
+    by_hand: &HashMap<String, String>,
+    rules: &[Rule],
+) -> Option<(String, bool)> {
     if let Some(g) = by_hand.get(&s.merchant) {
         return Some((g.clone(), false));
     }
-    rules.iter().find(|r| r.matches(s)).map(|r| (r.group.clone(), true))
+    rules
+        .iter()
+        .find(|r| r.matches(s))
+        .map(|r| (r.group.clone(), true))
 }
 
 #[cfg(test)]
@@ -370,14 +414,21 @@ mod tests {
         dates
             .iter()
             .map(|&date| {
-                let r = Row { date, amount: -paise, category: Some("Subscriptions".into()), merchant: Some(merchant.into()) };
+                let r = Row {
+                    date,
+                    amount: -paise,
+                    category: Some("Subscriptions".into()),
+                    merchant: Some(merchant.into()),
+                };
                 (r, String::new())
             })
             .collect()
     }
 
     fn every(start: NaiveDate, step: i64, n: usize) -> Vec<NaiveDate> {
-        (0..n).map(|i| start + Duration::days(step * i as i64)).collect()
+        (0..n)
+            .map(|i| start + Duration::days(step * i as i64))
+            .collect()
     }
 
     #[test]
@@ -387,7 +438,10 @@ mod tests {
         all.extend(rows("Weekly Maid", &every(day(2026, 9, 1), 7, 10), 50000));
         let monthly: Vec<_> = (1..=6).map(|m| day(2026, m, 5)).collect();
         all.extend(rows("Netflix", &monthly, 64900));
-        let quarterly: Vec<_> = [1, 4, 7, 10].into_iter().map(|m| day(2026, m, 12)).collect();
+        let quarterly: Vec<_> = [1, 4, 7, 10]
+            .into_iter()
+            .map(|m| day(2026, m, 12))
+            .collect();
         all.extend(rows("Insurance", &quarterly, 1_200_000));
         let found = detect(&all, &Options::default(), day(2026, 11, 20));
         let c = |m: &str| found.iter().find(|s| s.merchant == m).map(|s| s.cadence);
@@ -403,12 +457,31 @@ mod tests {
     #[test]
     fn one_off_and_irregular_charges_are_not_series() {
         let mut all = rows("Once", &[day(2026, 3, 1)], 100);
-        all.extend(rows("Irregular", &[day(2026, 1, 1), day(2026, 1, 9), day(2026, 3, 30), day(2026, 4, 2)], 100));
+        all.extend(rows(
+            "Irregular",
+            &[
+                day(2026, 1, 1),
+                day(2026, 1, 9),
+                day(2026, 3, 30),
+                day(2026, 4, 2),
+            ],
+            100,
+        ));
         // A weekly charge whose amount swings is shopping, not a subscription.
         let swing: Vec<(Row, String)> = every(day(2026, 9, 1), 7, 8)
             .into_iter()
             .enumerate()
-            .map(|(i, date)| (Row { date, amount: -(1000 + 900 * (i as i64 % 2)), category: None, merchant: Some("Grocer".into()) }, String::new()))
+            .map(|(i, date)| {
+                (
+                    Row {
+                        date,
+                        amount: -(1000 + 900 * (i as i64 % 2)),
+                        category: None,
+                        merchant: Some("Grocer".into()),
+                    },
+                    String::new(),
+                )
+            })
             .collect();
         all.extend(swing);
         assert!(detect(&all, &Options::default(), day(2026, 11, 1)).is_empty());
@@ -424,8 +497,14 @@ mod tests {
 
     #[test]
     fn a_charge_no_pattern_matches_is_found_by_its_narration() {
-        assert_eq!(narration_name("UPI-SPOTIFY-SUB-4412@ybl-X9Z"), Some("Spotify Sub".into()));
-        assert_eq!(narration_name("ACH D- HDFC LIFE 998877"), Some("Hdfc Life".into()));
+        assert_eq!(
+            narration_name("UPI-SPOTIFY-SUB-4412@ybl-X9Z"),
+            Some("Spotify Sub".into())
+        );
+        assert_eq!(
+            narration_name("ACH D- HDFC LIFE 998877"),
+            Some("Hdfc Life".into())
+        );
         assert_eq!(narration_name("UPI/123456/789"), None);
         // The reference number changes each month; the name does not.
         let dates: Vec<_> = (1..=5).map(|m| day(2026, m, 9)).collect();
@@ -433,12 +512,27 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &date)| {
-                (Row { date, amount: -39900, category: None, merchant: None }, format!("UPI-HOTSTAR-SUB-{}@ybl", 1000 + i))
+                (
+                    Row {
+                        date,
+                        amount: -39900,
+                        category: None,
+                        merchant: None,
+                    },
+                    format!("UPI-HOTSTAR-SUB-{}@ybl", 1000 + i),
+                )
             })
             .collect();
         let found = detect(&all, &Options::default(), day(2026, 5, 20));
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].merchant.as_str(), found[0].named, found[0].category.clone()), ("Hotstar Sub", false, None));
+        assert_eq!(
+            (
+                found[0].merchant.as_str(),
+                found[0].named,
+                found[0].category.clone()
+            ),
+            ("Hotstar Sub", false, None)
+        );
     }
 
     #[test]
@@ -447,7 +541,15 @@ mod tests {
         let mut all = Vec::new();
         for (i, m) in (1..=6).enumerate() {
             let paise = 500_000 + 300_000 * (i as i64 % 3);
-            all.push((Row { date: day(2026, m, 7), amount: -paise, category: Some("Transfers".into()), merchant: Some("Mom".into()) }, String::new()));
+            all.push((
+                Row {
+                    date: day(2026, m, 7),
+                    amount: -paise,
+                    category: Some("Transfers".into()),
+                    merchant: Some("Mom".into()),
+                },
+                String::new(),
+            ));
         }
         // Not excluded: the screen asks for every category.
         let found = detect(&all, &Options { exclude: vec![] }, day(2026, 6, 20));
@@ -458,8 +560,16 @@ mod tests {
     #[test]
     fn one_name_with_two_charges_is_split_by_amount() {
         // A merchant pattern that also catches an SIP: both repeat monthly, in different amounts.
-        let mut all = rows("Bank debit", &(1..=6).map(|m| day(2026, m, 12)).collect::<Vec<_>>(), 184_000);
-        all.extend(rows("Bank debit", &(1..=6).map(|m| day(2026, m, 10)).collect::<Vec<_>>(), 1_000_000));
+        let mut all = rows(
+            "Bank debit",
+            &(1..=6).map(|m| day(2026, m, 12)).collect::<Vec<_>>(),
+            184_000,
+        );
+        all.extend(rows(
+            "Bank debit",
+            &(1..=6).map(|m| day(2026, m, 10)).collect::<Vec<_>>(),
+            1_000_000,
+        ));
         let mut found = detect(&all, &Options::default(), day(2026, 6, 20));
         found.sort_by_key(|s| s.amount);
         assert_eq!(found.len(), 2);
@@ -470,20 +580,36 @@ mod tests {
     #[test]
     fn a_hand_pick_beats_a_rule_and_the_first_rule_wins() {
         let dates: Vec<_> = (1..=4).map(|m| day(2026, m, 5)).collect();
-        let s = detect(&rows("Netflix", &dates, 64900), &Options::default(), day(2026, 5, 1)).remove(0);
-        let rule = |id, group: &str, field, value: &str| Rule { id, group: group.into(), field, value: value.into() };
+        let s = detect(
+            &rows("Netflix", &dates, 64900),
+            &Options::default(),
+            day(2026, 5, 1),
+        )
+        .remove(0);
+        let rule = |id, group: &str, field, value: &str| Rule {
+            id,
+            group: group.into(),
+            field,
+            value: value.into(),
+        };
         let rules = [
             rule(1, "Fun", RuleField::Merchant, "net"),
             rule(2, "Bills", RuleField::Cadence, "monthly"),
         ];
-        assert_eq!(group_of(&s, &HashMap::new(), &rules), Some(("Fun".into(), true)));
+        assert_eq!(
+            group_of(&s, &HashMap::new(), &rules),
+            Some(("Fun".into(), true))
+        );
         let hand = HashMap::from([("Netflix".to_string(), "Bills".to_string())]);
         assert_eq!(group_of(&s, &hand, &rules), Some(("Bills".into(), false)));
         assert_eq!(group_of(&s, &HashMap::new(), &[]), None);
         assert!(rule(3, "Big", RuleField::AmountOver, "500").matches(&s));
         assert!(!rule(3, "Big", RuleField::AmountOver, "5000").matches(&s));
         assert!(check_rule_value(RuleField::Cadence, "Yearly").is_err());
-        assert_eq!(check_rule_value(RuleField::Cadence, " monthly ").unwrap(), "Monthly");
+        assert_eq!(
+            check_rule_value(RuleField::Cadence, " monthly ").unwrap(),
+            "Monthly"
+        );
         assert!(check_rule_value(RuleField::AmountOver, "-5").is_err());
     }
 }

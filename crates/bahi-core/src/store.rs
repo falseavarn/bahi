@@ -1,12 +1,7 @@
 //! SQLite store. Amounts are integer paise. Dates are ISO text.
 
-use crate::{
-    Statement, Txn,
-    bank::Bank,
-    patterns::{self, Pattern},
-    tags::{self, TagRule},
-};
 use crate::recurring;
+use crate::{Statement, Txn, bank::Bank};
 use chrono::NaiveDate;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
@@ -18,15 +13,11 @@ pub enum Edit {
     Category(i64, Option<String>),
     AddTag(i64, String),
     RemoveTag(i64, String),
+    /// Drop the hand edits of the row, so the rules decide its category and tags again.
+    Reset(i64),
 }
 
-pub struct Store(Connection);
-
-#[derive(Debug)]
-pub enum PatternError {
-    BadRegex(String),
-    Db(rusqlite::Error),
-}
+pub struct Store(pub(crate) Connection);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -64,38 +55,53 @@ CREATE TABLE IF NOT EXISTS txns (
     -- Same date, amount and balance can repeat in one day (a debit, a refund, the debit again).
     -- `nth` counts the repeats, so two statements that overlap give the same key.
     nth        INTEGER NOT NULL,
+    -- NULL is Uncategorized. A row the user changed by hand has `edited` set: rules leave it
+    -- alone until the user asks to apply them to all rows.
+    category   TEXT,
+    edited     INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, date, amount, balance, nth)
 );
--- A category exists on its own, so it can be empty. A pattern is in at most one category.
+-- A category exists on its own, so it can be empty.
 CREATE TABLE IF NOT EXISTS categories (
     name TEXT PRIMARY KEY
 );
+-- A pattern is a label with one or more regexes. It names the merchant of a narration.
+CREATE TABLE IF NOT EXISTS pattern_groups (
+    id      INTEGER PRIMARY KEY,
+    label   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    builtin INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS patterns (
     id       INTEGER PRIMARY KEY,
-    merchant TEXT NOT NULL,
-    category TEXT NOT NULL DEFAULT '', -- '' means the pattern only adds tags
-    regex    TEXT NOT NULL,
+    group_id INTEGER NOT NULL REFERENCES pattern_groups(id) ON DELETE CASCADE,
+    regex    TEXT NOT NULL
+);
+-- A rule needs a pattern. `filter` is optional search text (amount, type, narration, date).
+-- It gives a category ('' for none) and tags to the rows it picks. Rules run in the order
+-- builtin, pos, id. The first rule with a category gives the category. Every rule adds tags.
+CREATE TABLE IF NOT EXISTS rules (
+    id       INTEGER PRIMARY KEY,
+    pos      INTEGER NOT NULL,
+    -- A JSON array of pattern ids, like [3,7]. A row needs one of them.
+    patterns TEXT NOT NULL,
+    filter   TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
     builtin  INTEGER NOT NULL DEFAULT 0
 );
--- A pattern adds any number of tags to the rows it matches. A tag needs no pattern.
-CREATE TABLE IF NOT EXISTS pattern_tags (
-    pattern_id INTEGER NOT NULL REFERENCES patterns(id) ON DELETE CASCADE,
-    tag        TEXT NOT NULL,
-    PRIMARY KEY (pattern_id, tag)
+CREATE TABLE IF NOT EXISTS rule_tags (
+    rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL,
+    PRIMARY KEY (rule_id, tag)
 );
 CREATE TABLE IF NOT EXISTS tag_colors (
     tag   TEXT PRIMARY KEY,
     color TEXT NOT NULL -- #RRGGBB
 );
+-- Every tag a row has now, from rules and by hand.
 CREATE TABLE IF NOT EXISTS txn_tags (
     txn_id INTEGER NOT NULL REFERENCES txns(id) ON DELETE CASCADE,
     tag    TEXT NOT NULL,
     PRIMARY KEY (txn_id, tag)
-);
--- A category the user set on one row by hand. It wins over the pattern's category.
-CREATE TABLE IF NOT EXISTS txn_category (
-    txn_id   INTEGER PRIMARY KEY REFERENCES txns(id) ON DELETE CASCADE,
-    category TEXT NOT NULL
 );
 -- Groups for recurring charges. `pos` is the tab order.
 CREATE TABLE IF NOT EXISTS recurring_groups (
@@ -124,129 +130,84 @@ CREATE TABLE IF NOT EXISTS imports (
     at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );";
 
+/// Version 2: patterns are groups, rules give category and tags, a row keeps its own category.
+pub(crate) const SCHEMA_VERSION: i64 = 2;
+
 type Result<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        // An older database is changed once and cannot go back, so keep a copy first.
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let has_data: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'",
-            [],
-            |r| r.get(0),
-        )?;
-        if version == 0 && has_data > 0 {
-            let _ = std::fs::copy(path, format!("{path}.before-categories"));
-        }
-        Self::init(conn)
+        Self::init(Connection::open(path)?)
     }
 
     pub fn in_memory() -> Result<Store> {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    /// Make the tables of a new database. A database from an older Bahi is refused and left
+    /// as it is.
+    pub(crate) fn init(conn: Connection) -> Result<Store> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let old: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'",
+            [],
+            |r| r.get(0),
+        )?;
         let store = Store(conn);
-        store.migrate()?;
+        if version >= SCHEMA_VERSION {
+            // Tables added later within one version.
+            store.0.execute_batch(SCHEMA)?;
+            store.widen_rule_patterns()?;
+            return Ok(store);
+        }
+        if old > 0 {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "this database is from an older Bahi. Move the file away, then import your statements again.".into(),
+            ));
+        }
+        // One transaction, so a stop half way does not leave a file that looks old.
+        let tx = store.0.unchecked_transaction()?;
+        store.0.execute_batch(SCHEMA)?;
+        store.insert_builtins()?;
+        store.0.execute_batch(&format!(
+            "INSERT OR IGNORE INTO categories (name) SELECT DISTINCT category FROM rules WHERE category <> '';
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))?;
+        tx.commit()?;
         Ok(store)
     }
 
-    /// Version 1: patterns hold built-in rules too, categories and pattern tags are tables, and a
-    /// tag rule is a tag on a pattern. Runs once on a new or an older database.
-    fn migrate(&self) -> Result<()> {
-        let version: i64 = self.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version >= 1 {
+    /// A rule took one pattern, in `group_id`. Now it takes a list, in `patterns`. SQLite cannot
+    /// change that column in place, so the table is copied. The rules and their tags stay.
+    fn widen_rule_patterns(&self) -> Result<()> {
+        let old: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('rules') WHERE name = 'group_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        if old == 0 {
             return Ok(());
         }
+        // Off, or the drop of the old table would take the tags of every rule with it.
+        self.0.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let tx = self.0.unchecked_transaction()?;
-        let has_col: i64 = self.0.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('patterns') WHERE name = 'builtin'",
-            [],
-            |r| r.get(0),
+        tx.execute_batch(
+            "CREATE TABLE rules_wide (
+                 id       INTEGER PRIMARY KEY,
+                 pos      INTEGER NOT NULL,
+                 patterns TEXT NOT NULL,
+                 filter   TEXT NOT NULL DEFAULT '',
+                 category TEXT NOT NULL DEFAULT '',
+                 builtin  INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO rules_wide
+                 SELECT id, pos, json_array(group_id), filter, category, builtin FROM rules;
+             DROP TABLE rules;
+             ALTER TABLE rules_wide RENAME TO rules;",
         )?;
-        if has_col == 0 {
-            self.0.execute_batch(
-                "ALTER TABLE patterns ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0;",
-            )?;
-        }
-        let has_rules: i64 = self.0.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'tag_rules'",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_rules > 0 {
-            let old: Vec<(String, String)> = {
-                let mut q = self
-                    .0
-                    .prepare("SELECT tag, regex FROM tag_rules ORDER BY id")?;
-                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_>>()?
-            };
-            for (tag, regex) in old {
-                // The same regex on a pattern: tag that pattern. Else a pattern that only tags.
-                let id: Option<i64> = self
-                    .0
-                    .query_row(
-                        "SELECT id FROM patterns WHERE regex = ?1 ORDER BY id",
-                        [&regex],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let id = match id {
-                    Some(id) => id,
-                    None => {
-                        self.0.execute(
-                            "INSERT INTO patterns (merchant, category, regex) VALUES (?1, '', ?2)",
-                            params![tag, regex],
-                        )?;
-                        self.0.last_insert_rowid()
-                    }
-                };
-                self.0.execute(
-                    "INSERT INTO pattern_tags (pattern_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                    params![id, tag],
-                )?;
-            }
-            self.0.execute_batch("DROP TABLE tag_rules;")?;
-        }
-        self.insert_builtins()?;
-        self.0.execute_batch(
-            "INSERT OR IGNORE INTO categories (name) SELECT DISTINCT category FROM patterns WHERE category <> '';
-             PRAGMA user_version = 1;",
-        )?;
-        tx.commit()
-    }
-
-    /// Add the built-in patterns that are not stored yet. Returns how many were added.
-    fn insert_builtins(&self) -> Result<usize> {
-        let mut added = 0;
-        for p in patterns::seed() {
-            let have: i64 = self.0.query_row(
-                "SELECT COUNT(*) FROM patterns WHERE merchant = ?1 AND category = ?2 AND regex = ?3",
-                params![p.merchant, p.category, p.regex],
-                |r| r.get(0),
-            )?;
-            if have == 0 {
-                self.0.execute(
-                    "INSERT INTO patterns (merchant, category, regex, builtin) VALUES (?1, ?2, ?3, 1)",
-                    params![p.merchant, p.category, p.regex],
-                )?;
-                self.0.execute(
-                    "INSERT OR IGNORE INTO categories (name) VALUES (?1)",
-                    [&p.category],
-                )?;
-                added += 1;
-            }
-        }
-        Ok(added)
-    }
-
-    /// Put back any built-in pattern that was deleted or changed. Returns how many were added.
-    pub fn restore_builtins(&self) -> Result<usize> {
-        self.insert_builtins()
+        tx.commit()?;
+        self.0.execute_batch("PRAGMA foreign_keys = ON;")
     }
 
     /// Add a statement. The account is made on first use. Rows already stored are skipped.
@@ -291,6 +252,10 @@ impl Store {
             params![account_id, source, added as i64, skipped as i64],
         )?;
         tx.commit()?;
+        if added > 0 {
+            self.apply_rules(false)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        }
         Ok(Import {
             account_id,
             added,
@@ -298,191 +263,10 @@ impl Store {
         })
     }
 
-    /// Every pattern: the user's first, then the built-in ones, each group oldest first.
-    /// This is the order in which they match.
-    pub fn patterns(&self) -> Result<Vec<Pattern>> {
-        let mut q = self.0.prepare(
-            "SELECT id, merchant, category, regex, builtin FROM patterns ORDER BY builtin, id",
-        )?;
-        q.query_map([], |r| {
-            Ok(Pattern {
-                id: r.get(0)?,
-                merchant: r.get(1)?,
-                category: r.get(2)?,
-                regex: r.get(3)?,
-                builtin: r.get::<_, i64>(4)? != 0,
-            })
-        })?
-        .collect()
-    }
-
-    /// A new pattern of the user's. The regex is checked first. An empty category makes a
-    /// pattern that only adds tags.
-    pub fn add_pattern(
-        &self,
-        merchant: &str,
-        category: &str,
-        regex: &str,
-    ) -> std::result::Result<i64, PatternError> {
-        patterns::validate(regex).map_err(PatternError::BadRegex)?;
-        let category = category.trim();
-        self.0
-            .execute(
-                "INSERT INTO patterns (merchant, category, regex) VALUES (?1, ?2, ?3)",
-                params![merchant.trim(), category, regex],
-            )
-            .map_err(PatternError::Db)?;
-        let id = self.0.last_insert_rowid();
-        self.keep_category(category).map_err(PatternError::Db)?;
-        Ok(id)
-    }
-
-    /// Change a pattern. A built-in pattern that is changed becomes the user's.
-    pub fn update_pattern(
-        &self,
-        id: i64,
-        merchant: &str,
-        category: &str,
-        regex: &str,
-    ) -> std::result::Result<(), PatternError> {
-        patterns::validate(regex).map_err(PatternError::BadRegex)?;
-        let category = category.trim();
-        self.0
-            .execute(
-                "UPDATE patterns SET merchant = ?2, category = ?3, regex = ?4, builtin = 0 WHERE id = ?1",
-                params![id, merchant.trim(), category, regex],
-            )
-            .map_err(PatternError::Db)?;
-        self.keep_category(category).map_err(PatternError::Db)
-    }
-
-    /// Put a pattern in a category, or in none with an empty name. This moves it out of its old
-    /// category. A built-in pattern that moves becomes the user's.
-    pub fn set_pattern_category(&self, id: i64, category: &str) -> Result<()> {
-        let category = category.trim();
-        self.0.execute(
-            "UPDATE patterns SET category = ?2, builtin = 0 WHERE id = ?1",
-            params![id, category],
-        )?;
-        self.keep_category(category)
-    }
-
-    /// Its tag links go with it.
-    pub fn delete_pattern(&self, id: i64) -> Result<()> {
-        self.0.execute("DELETE FROM patterns WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// The category row for a name, made when missing. An empty name is no category.
-    fn keep_category(&self, name: &str) -> Result<()> {
-        if !name.is_empty() {
-            self.0.execute(
-                "INSERT OR IGNORE INTO categories (name) VALUES (?1)",
-                [name],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Every category with the number of patterns in it, by name.
-    pub fn categories(&self) -> Result<Vec<(String, usize)>> {
-        let mut q = self.0.prepare(
-            "SELECT c.name, COUNT(p.id) FROM categories c LEFT JOIN patterns p ON p.category = c.name
-             GROUP BY c.name ORDER BY c.name COLLATE NOCASE",
-        )?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?
-            .collect()
-    }
-
-    pub fn add_category(&self, name: &str) -> std::result::Result<(), String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("A category needs a name.".into());
-        }
-        let n: i64 = self
-            .0
-            .query_row(
-                "SELECT COUNT(*) FROM categories WHERE name = ?1",
-                [name],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if n > 0 {
-            return Err(format!("The category \"{name}\" exists already."));
-        }
-        self.keep_category(name).map_err(|e| e.to_string())
-    }
-
-    /// Its patterns move with the name. The new name must be free.
-    pub fn rename_category(&self, old: &str, new: &str) -> std::result::Result<(), String> {
-        let new = new.trim();
-        if new.is_empty() {
-            return Err("A category needs a name.".into());
-        }
-        if new == old {
-            return Ok(());
-        }
-        let taken: i64 = self
-            .0
-            .query_row(
-                "SELECT COUNT(*) FROM categories WHERE name = ?1",
-                [new],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if taken > 0 {
-            return Err(format!("The category \"{new}\" exists already."));
-        }
-        let e = |e: rusqlite::Error| e.to_string();
-        self.0
-            .execute(
-                "UPDATE categories SET name = ?2 WHERE name = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        self.0
-            .execute(
-                "UPDATE patterns SET category = ?2 WHERE category = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        self.0
-            .execute(
-                "UPDATE txn_category SET category = ?2 WHERE category = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        Ok(())
-    }
-
-    /// The category and its patterns go. Returns how many patterns went.
-    pub fn delete_category(&self, name: &str) -> Result<usize> {
-        let n = self
-            .0
-            .execute("DELETE FROM patterns WHERE category = ?1", [name])?;
-        self.0
-            .execute("DELETE FROM txn_category WHERE category = ?1", [name])?;
-        self.0
-            .execute("DELETE FROM categories WHERE name = ?1", [name])?;
-        Ok(n)
-    }
-
-    /// Apply a batch of row edits in one transaction: all of them, or none.
-    pub fn apply_edits(&self, edits: &[Edit]) -> std::result::Result<(), String> {
-        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
-        for e in edits {
-            match e {
-                Edit::Category(id, c) => self.set_txn_category(*id, c.as_deref())?,
-                Edit::AddTag(id, g) => self.add_tag(*id, g)?,
-                Edit::RemoveTag(id, g) => self.remove_tag(*id, g).map_err(|e| e.to_string())?,
-            }
-        }
-        tx.commit().map_err(|e| e.to_string())
-    }
-
-    /// Recurring groups in tab order.
     pub fn rec_groups(&self) -> Result<Vec<String>> {
-        let mut q = self.0.prepare("SELECT name FROM recurring_groups ORDER BY pos, name")?;
+        let mut q = self
+            .0
+            .prepare("SELECT name FROM recurring_groups ORDER BY pos, name")?;
         q.query_map([], |r| r.get(0))?.collect()
     }
 
@@ -492,7 +276,12 @@ impl Store {
         if name.is_empty() {
             return Err("A group needs a name.".into());
         }
-        if self.rec_groups().map_err(|e| e.to_string())?.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+        if self
+            .rec_groups()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(name))
+        {
             return Err(format!("The group \"{name}\" exists already."));
         }
         self.0
@@ -513,7 +302,12 @@ impl Store {
         if new.is_empty() {
             return Err("A group needs a name.".into());
         }
-        if self.rec_groups().map_err(|e| e.to_string())?.iter().any(|g| g.eq_ignore_ascii_case(new)) {
+        if self
+            .rec_groups()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(new))
+        {
             return Err(format!("The group \"{new}\" exists already."));
         }
         let e = |e: rusqlite::Error| e.to_string();
@@ -541,16 +335,27 @@ impl Store {
 
     /// Merchants put in a group by hand.
     pub fn rec_assign(&self) -> Result<HashMap<String, String>> {
-        let mut q = self.0.prepare("SELECT merchant, grp FROM recurring_assign")?;
+        let mut q = self
+            .0
+            .prepare("SELECT merchant, grp FROM recurring_assign")?;
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
     /// Put a merchant in a group by hand, or `None` to let the rules decide again.
-    pub fn set_rec_assign(&self, merchant: &str, group: Option<&str>) -> std::result::Result<(), String> {
+    pub fn set_rec_assign(
+        &self,
+        merchant: &str,
+        group: Option<&str>,
+    ) -> std::result::Result<(), String> {
         let e = |e: rusqlite::Error| e.to_string();
         match group.map(str::trim).filter(|g| !g.is_empty()) {
             Some(g) => {
-                let g = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(g)) {
+                let g = match self
+                    .rec_groups()
+                    .map_err(e)?
+                    .into_iter()
+                    .find(|x| x.eq_ignore_ascii_case(g))
+                {
                     Some(existing) => existing,
                     None => self.add_rec_group(g)?,
                 };
@@ -563,7 +368,12 @@ impl Store {
                     .map_err(e)?;
             }
             None => {
-                self.0.execute("DELETE FROM recurring_assign WHERE merchant = ?1", [merchant]).map_err(e)?;
+                self.0
+                    .execute(
+                        "DELETE FROM recurring_assign WHERE merchant = ?1",
+                        [merchant],
+                    )
+                    .map_err(e)?;
             }
         }
         Ok(())
@@ -571,25 +381,47 @@ impl Store {
 
     /// Auto-sort rules in the order they are tried.
     pub fn rec_rules(&self) -> Result<Vec<recurring::Rule>> {
-        let mut q = self.0.prepare("SELECT id, grp, field, value FROM recurring_rules ORDER BY pos, id")?;
+        let mut q = self
+            .0
+            .prepare("SELECT id, grp, field, value FROM recurring_rules ORDER BY pos, id")?;
         let rows = q.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
             let (id, group, field, value) = r?;
             if let Some(field) = recurring::RuleField::from_code(&field) {
-                out.push(recurring::Rule { id, group, field, value });
+                out.push(recurring::Rule {
+                    id,
+                    group,
+                    field,
+                    value,
+                });
             }
         }
         Ok(out)
     }
 
     /// Add a rule at the end. The value is checked, and the group is made if it is new.
-    pub fn add_rec_rule(&self, group: &str, field: recurring::RuleField, value: &str) -> std::result::Result<i64, String> {
+    pub fn add_rec_rule(
+        &self,
+        group: &str,
+        field: recurring::RuleField,
+        value: &str,
+    ) -> std::result::Result<i64, String> {
         let value = recurring::check_rule_value(field, value)?;
         let e = |e: rusqlite::Error| e.to_string();
-        let group = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(group.trim())) {
+        let group = match self
+            .rec_groups()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.eq_ignore_ascii_case(group.trim()))
+        {
             Some(existing) => existing,
             None => self.add_rec_group(group)?,
         };
@@ -603,21 +435,36 @@ impl Store {
     }
 
     /// Change a rule and keep its place in the order.
-    pub fn update_rec_rule(&self, id: i64, group: &str, field: recurring::RuleField, value: &str) -> std::result::Result<(), String> {
+    pub fn update_rec_rule(
+        &self,
+        id: i64,
+        group: &str,
+        field: recurring::RuleField,
+        value: &str,
+    ) -> std::result::Result<(), String> {
         let value = recurring::check_rule_value(field, value)?;
         let e = |e: rusqlite::Error| e.to_string();
-        let group = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(group.trim())) {
+        let group = match self
+            .rec_groups()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.eq_ignore_ascii_case(group.trim()))
+        {
             Some(existing) => existing,
             None => self.add_rec_group(group)?,
         };
         self.0
-            .execute("UPDATE recurring_rules SET grp = ?2, field = ?3, value = ?4 WHERE id = ?1", params![id, group, field.code(), value])
+            .execute(
+                "UPDATE recurring_rules SET grp = ?2, field = ?3, value = ?4 WHERE id = ?1",
+                params![id, group, field.code(), value],
+            )
             .map_err(e)?;
         Ok(())
     }
 
     pub fn delete_rec_rule(&self, id: i64) -> Result<()> {
-        self.0.execute("DELETE FROM recurring_rules WHERE id = ?1", [id])?;
+        self.0
+            .execute("DELETE FROM recurring_rules WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -627,7 +474,11 @@ impl Store {
         let Some(i) = rules.iter().position(|r| r.id == id) else {
             return Ok(());
         };
-        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < rules.len()) };
+        let j = if up {
+            i.checked_sub(1)
+        } else {
+            Some(i + 1).filter(|&j| j < rules.len())
+        };
         let Some(j) = j else {
             return Ok(());
         };
@@ -635,174 +486,11 @@ impl Store {
         let mut order: Vec<i64> = rules.iter().map(|r| r.id).collect();
         order.swap(i, j);
         for (pos, id) in order.into_iter().enumerate() {
-            self.0.execute("UPDATE recurring_rules SET pos = ?2 WHERE id = ?1", params![id, pos as i64])?;
+            self.0.execute(
+                "UPDATE recurring_rules SET pos = ?2 WHERE id = ?1",
+                params![id, pos as i64],
+            )?;
         }
-        Ok(())
-    }
-
-    /// Categories set by hand on single rows, by row id.
-    pub fn manual_categories(&self) -> Result<HashMap<i64, String>> {
-        let mut q = self.0.prepare("SELECT txn_id, category FROM txn_category")?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-    }
-
-    /// Set the category of one row by hand, and make the category if it is new.
-    /// `None` takes the hand-set category away, so the pattern's category shows again.
-    pub fn set_txn_category(&self, txn_id: i64, category: Option<&str>) -> std::result::Result<(), String> {
-        let e = |e: rusqlite::Error| e.to_string();
-        match category.map(str::trim).filter(|c| !c.is_empty()) {
-            Some(c) => {
-                self.keep_category(c).map_err(e)?;
-                self.0
-                    .execute(
-                        "INSERT INTO txn_category (txn_id, category) VALUES (?1, ?2)
-                         ON CONFLICT(txn_id) DO UPDATE SET category = excluded.category",
-                        params![txn_id, c],
-                    )
-                    .map_err(e)?;
-            }
-            None => {
-                self.0
-                    .execute("DELETE FROM txn_category WHERE txn_id = ?1", [txn_id])
-                    .map_err(e)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Tags each pattern adds, by pattern id.
-    pub fn pattern_tags(&self) -> Result<HashMap<i64, Vec<String>>> {
-        let mut q = self
-            .0
-            .prepare("SELECT pattern_id, tag FROM pattern_tags ORDER BY tag")?;
-        let mut m: HashMap<i64, Vec<String>> = HashMap::new();
-        for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, tag) = r?;
-            m.entry(id).or_default().push(tag);
-        }
-        Ok(m)
-    }
-
-    /// The tags a pattern adds are exactly `tags`. Every tag is checked before any change.
-    pub fn set_pattern_tags(&self, id: i64, tags: &[String]) -> std::result::Result<(), String> {
-        let mut clean = Vec::new();
-        for t in tags {
-            let n = tags::normalize(t).ok_or_else(|| {
-                format!(
-                    "\"{}\" is not a tag. A tag is 1 to {} characters.",
-                    t.trim(),
-                    tags::MAX_LEN
-                )
-            })?;
-            if !clean.contains(&n) {
-                clean.push(n);
-            }
-        }
-        let e = |e: rusqlite::Error| e.to_string();
-        self.0
-            .execute("DELETE FROM pattern_tags WHERE pattern_id = ?1", [id])
-            .map_err(e)?;
-        for t in &clean {
-            self.0
-                .execute(
-                    "INSERT INTO pattern_tags (pattern_id, tag) VALUES (?1, ?2)",
-                    params![id, t],
-                )
-                .map_err(e)?;
-            self.ensure_color(t).map_err(e)?;
-        }
-        Ok(())
-    }
-
-    /// The patterns that add `tag`, by pattern id.
-    pub fn patterns_of_tag(&self, tag: &str) -> Result<Vec<i64>> {
-        let mut q = self
-            .0
-            .prepare("SELECT pattern_id FROM pattern_tags WHERE tag = ?1 ORDER BY pattern_id")?;
-        q.query_map([tag], |r| r.get(0))?.collect()
-    }
-
-    /// The tag is added by exactly these patterns. Other tags of each pattern stay.
-    pub fn set_tag_patterns(&self, tag: &str, ids: &[i64]) -> std::result::Result<(), String> {
-        let e = |e: rusqlite::Error| e.to_string();
-        let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
-        self.0
-            .execute("DELETE FROM pattern_tags WHERE tag = ?1", [&tag])
-            .map_err(e)?;
-        for id in ids {
-            self.0
-                .execute(
-                    "INSERT INTO pattern_tags (pattern_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                    params![id, tag],
-                )
-                .map_err(e)?;
-        }
-        self.ensure_color(&tag).map_err(e)
-    }
-
-    /// Make a tag. It needs no pattern and no row. `color` is "#RRGGBB"; none picks the next preset.
-    pub fn create_tag(
-        &self,
-        tag: &str,
-        color: Option<&str>,
-    ) -> std::result::Result<String, String> {
-        let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
-        match color {
-            Some(c) => self.set_tag_color(&tag, c)?,
-            None => self.ensure_color(&tag).map_err(|e| e.to_string())?,
-        }
-        Ok(tag)
-    }
-
-    /// Rename a tag everywhere. If the new name is already a tag the two merge.
-    pub fn rename_tag(&self, old: &str, new: &str) -> std::result::Result<(), String> {
-        let new = tags::normalize(new)
-            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
-        if new == old {
-            return Ok(());
-        }
-        let e = |e: rusqlite::Error| e.to_string();
-        self.0
-            .execute(
-                "UPDATE OR IGNORE txn_tags SET tag = ?2 WHERE tag = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        self.0
-            .execute("DELETE FROM txn_tags WHERE tag = ?1", [old])
-            .map_err(e)?;
-        self.0
-            .execute(
-                "UPDATE OR IGNORE pattern_tags SET tag = ?2 WHERE tag = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        self.0
-            .execute("DELETE FROM pattern_tags WHERE tag = ?1", [old])
-            .map_err(e)?;
-        // The new name keeps its color if it has one.
-        self.0
-            .execute(
-                "UPDATE OR IGNORE tag_colors SET tag = ?2 WHERE tag = ?1",
-                params![old, new],
-            )
-            .map_err(e)?;
-        self.0
-            .execute("DELETE FROM tag_colors WHERE tag = ?1", [old])
-            .map_err(e)?;
-        self.ensure_color(&new).map_err(e)
-    }
-
-    /// The tag leaves every row, every pattern and the color list.
-    pub fn delete_tag(&self, tag: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM txn_tags WHERE tag = ?1", [tag])?;
-        self.0
-            .execute("DELETE FROM pattern_tags WHERE tag = ?1", [tag])?;
-        self.0
-            .execute("DELETE FROM tag_colors WHERE tag = ?1", [tag])?;
         Ok(())
     }
 
@@ -862,94 +550,6 @@ impl Store {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    /// Tags added by hand, by row id. Tags from rules are not stored.
-    pub fn manual_tags(&self) -> Result<HashMap<i64, Vec<String>>> {
-        let mut q = self
-            .0
-            .prepare("SELECT txn_id, tag FROM txn_tags ORDER BY tag")?;
-        let mut m: HashMap<i64, Vec<String>> = HashMap::new();
-        for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, tag) = r?;
-            m.entry(id).or_default().push(tag);
-        }
-        Ok(m)
-    }
-
-    /// Add a tag to a row. The tag is cleaned first. A tag the row has already is not added twice.
-    pub fn add_tag(&self, txn_id: i64, tag: &str) -> std::result::Result<(), String> {
-        let tag = tags::normalize(tag)
-            .ok_or_else(|| format!("A tag is 1 to {} characters.", tags::MAX_LEN))?;
-        self.0
-            .execute(
-                "INSERT INTO txn_tags (txn_id, tag) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                params![txn_id, tag],
-            )
-            .map_err(|e| e.to_string())?;
-        self.ensure_color(&tag).map_err(|e| e.to_string())
-    }
-
-    /// A tag with no color gets the next unused preset, so a new tag is never plain.
-    /// The user can change it.
-    fn ensure_color(&self, tag: &str) -> Result<()> {
-        let colors = self.tag_colors()?;
-        if !colors.contains_key(tag) {
-            let used: Vec<String> = colors.into_values().collect();
-            self.0.execute(
-                "INSERT INTO tag_colors (tag, color) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                params![tag, tags::suggest_color(&used)],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn remove_tag(&self, txn_id: i64, tag: &str) -> Result<()> {
-        self.0.execute(
-            "DELETE FROM txn_tags WHERE txn_id = ?1 AND tag = ?2",
-            params![txn_id, tag],
-        )?;
-        Ok(())
-    }
-
-    /// Color of each tag that has one, as "#RRGGBB".
-    pub fn tag_colors(&self) -> Result<HashMap<String, String>> {
-        let mut q = self.0.prepare("SELECT tag, color FROM tag_colors")?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-    }
-
-    /// Give a tag a color. The color replaces an earlier one.
-    pub fn set_tag_color(&self, tag: &str, color: &str) -> std::result::Result<(), String> {
-        let tag = tags::normalize(tag).ok_or("That is not a tag.")?;
-        let color = tags::hex(tags::parse_color(color).ok_or("A color looks like #F4623A.")?);
-        self.0
-            .execute(
-                "INSERT INTO tag_colors (tag, color) VALUES (?1, ?2) ON CONFLICT (tag) DO UPDATE SET color = ?2",
-                params![tag, color],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn clear_tag_color(&self, tag: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM tag_colors WHERE tag = ?1", [tag])?;
-        Ok(())
-    }
-
-    /// One rule for each tag of each pattern: the tag and the pattern's regex. `id` is the pattern's.
-    pub fn tag_rules(&self) -> Result<Vec<TagRule>> {
-        let mut q = self.0.prepare(
-            "SELECT p.id, t.tag, p.regex FROM pattern_tags t JOIN patterns p ON p.id = t.pattern_id ORDER BY p.id, t.tag",
-        )?;
-        q.query_map([], |r| {
-            Ok(TagRule {
-                id: r.get(0)?,
-                tag: r.get(1)?,
-                regex: r.get(2)?,
-            })
-        })?
-        .collect()
     }
 
     /// Rows in date order. Rows of one day keep the order in which they were stored.
@@ -1027,7 +627,13 @@ mod tests {
             let last = NaiveDate::from_ymd_opt(2026, m, 28).unwrap();
             for amount in [-100, 100, -100] {
                 balance += amount;
-                rows.push(Txn { date: last, narration: format!("m{m}x{amount}"), reference: String::new(), amount, balance });
+                rows.push(Txn {
+                    date: last,
+                    narration: format!("m{m}x{amount}"),
+                    reference: String::new(),
+                    amount,
+                    balance,
+                });
             }
         }
         rows
@@ -1038,7 +644,10 @@ mod tests {
         use chrono::Datelike;
         let rows = year_rows();
         let month = |m: u32| -> Vec<Txn> {
-            rows.iter().filter(|t| t.date.month() == m).cloned().collect()
+            rows.iter()
+                .filter(|t| t.date.month() == m)
+                .cloned()
+                .collect()
         };
         let all: Vec<_> = rows.iter().map(|t| (t.date, t.amount, t.balance)).collect();
         // Monthly first, then the year; the year first, then the months; the months newest first.
@@ -1052,9 +661,17 @@ mod tests {
             let mut id = 0;
             for step in order {
                 let txns = step.map_or_else(|| rows.clone(), month);
-                id = st.import(Bank::Hdfc, &statement(txns), "x").unwrap().account_id;
+                id = st
+                    .import(Bank::Hdfc, &statement(txns), "x")
+                    .unwrap()
+                    .account_id;
             }
-            let got: Vec<_> = st.txns(id).unwrap().iter().map(|t| (t.date, t.amount, t.balance)).collect();
+            let got: Vec<_> = st
+                .txns(id)
+                .unwrap()
+                .iter()
+                .map(|t| (t.date, t.amount, t.balance))
+                .collect();
             assert_eq!(got.len(), all.len(), "no row lost or doubled");
             let mut want = all.clone();
             want.sort_by_key(|r| r.0); // the store orders by date, then by arrival
@@ -1095,124 +712,43 @@ mod tests {
     }
 
     #[test]
-    fn user_patterns_are_stored_and_checked() {
-        let st = Store::in_memory().unwrap();
-        assert!(matches!(
-            st.add_pattern("X", "Y", "(bad"),
-            Err(PatternError::BadRegex(_))
-        ));
-        let built_in = st.patterns().unwrap().len();
-        assert_eq!(built_in, patterns::seed().len());
-        let id = st.add_pattern("My landlord", "Rent", "JANESMITH").unwrap();
-        let all = st.patterns().unwrap();
-        assert_eq!(all.len(), built_in + 1);
-        // The user's pattern is first, so it wins over a built-in one.
-        assert_eq!(all[0].id, id);
-        let c = patterns::Categorizer::from_all(&all).unwrap();
-        assert_eq!(c.categorize("UPI-JANE SMITH").unwrap().category, "Rent");
-        st.delete_pattern(id).unwrap();
-        assert_eq!(st.patterns().unwrap().len(), built_in);
-    }
-
-    #[test]
-    fn pattern_update_and_built_in_become_the_users() {
-        let st = Store::in_memory().unwrap();
-        let first = st
-            .patterns()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.builtin)
-            .unwrap();
-        st.update_pattern(first.id, "Renamed", "Other", &first.regex)
-            .unwrap();
-        let p = st
-            .patterns()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == first.id)
-            .unwrap();
-        assert_eq!(
-            (p.merchant.as_str(), p.category.as_str(), p.builtin),
-            ("Renamed", "Other", false)
-        );
-        assert!(st.categories().unwrap().iter().any(|c| c.0 == "Other"));
-        assert!(matches!(
-            st.update_pattern(first.id, "X", "Y", "(bad"),
-            Err(PatternError::BadRegex(_))
-        ));
-        // Restore puts the original back and leaves the edit.
-        assert_eq!(st.restore_builtins().unwrap(), 1);
-        assert_eq!(st.restore_builtins().unwrap(), 0);
-    }
-
-    #[test]
-    fn categories_have_their_own_life() {
-        let st = Store::in_memory().unwrap();
-        st.add_category("Pets").unwrap();
-        assert!(st.add_category("Pets").is_err());
-        assert!(st.add_category("  ").is_err());
-        let count = |name: &str| {
-            st.categories()
-                .unwrap()
-                .into_iter()
-                .find(|c| c.0 == name)
-                .map(|c| c.1)
-        };
-        assert_eq!(count("Pets"), Some(0));
-        st.add_pattern("Vet", "Pets", "VETCLINIC").unwrap();
-        assert_eq!(count("Pets"), Some(1));
-        let vet = st
-            .patterns()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.regex == "VETCLINIC")
-            .unwrap()
-            .id;
-        let other = st.add_pattern("Pound", "Food", "POUNDX").unwrap();
-        st.set_pattern_category(other, "Pets").unwrap();
-        assert_eq!(count("Pets"), Some(2));
-        st.set_pattern_category(other, "").unwrap();
-        assert_eq!(count("Pets"), Some(1));
-        assert!(
-            st.patterns()
-                .unwrap()
-                .iter()
-                .any(|p| p.id == other && p.category.is_empty())
-        );
-        let _ = vet;
-        st.rename_category("Pets", "Animals").unwrap();
-        assert_eq!((count("Pets"), count("Animals")), (None, Some(1)));
-        assert!(
-            st.rename_category("Animals", "Food").is_err(),
-            "a built-in name is taken"
-        );
-        assert_eq!(st.delete_category("Animals").unwrap(), 1);
-        assert_eq!(count("Animals"), None);
-        assert!(
-            st.patterns()
-                .unwrap()
-                .iter()
-                .all(|p| p.regex != "VETCLINIC")
-        );
-    }
-
-    #[test]
     fn recurring_groups_hand_picks_and_rules() {
         use crate::recurring::RuleField;
         let st = Store::in_memory().unwrap();
         st.add_rec_group("Bills").unwrap();
-        assert!(st.add_rec_group("bills").is_err(), "names are unique, ignoring case");
+        assert!(
+            st.add_rec_group("bills").is_err(),
+            "names are unique, ignoring case"
+        );
         st.set_rec_assign("Netflix", Some("Fun")).unwrap(); // makes the group
         assert_eq!(st.rec_groups().unwrap(), vec!["Bills", "Fun"]);
-        let a = st.add_rec_rule("Bills", RuleField::Merchant, " power ").unwrap();
-        let b = st.add_rec_rule("Fun", RuleField::Cadence, "weekly").unwrap();
-        assert!(st.add_rec_rule("Fun", RuleField::AmountOver, "abc").is_err());
+        let a = st
+            .add_rec_rule("Bills", RuleField::Merchant, " power ")
+            .unwrap();
+        let b = st
+            .add_rec_rule("Fun", RuleField::Cadence, "weekly")
+            .unwrap();
+        assert!(
+            st.add_rec_rule("Fun", RuleField::AmountOver, "abc")
+                .is_err()
+        );
         st.move_rec_rule(b, true).unwrap();
-        assert_eq!(st.rec_rules().unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![b, a]);
+        assert_eq!(
+            st.rec_rules()
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![b, a]
+        );
         assert_eq!(st.rec_rules().unwrap()[1].value, "power");
-        st.update_rec_rule(a, "Bills", RuleField::Merchant, "electric").unwrap();
+        st.update_rec_rule(a, "Bills", RuleField::Merchant, "electric")
+            .unwrap();
         assert_eq!(st.rec_rules().unwrap()[1].value, "electric");
-        assert!(st.update_rec_rule(a, "Bills", RuleField::Cadence, "yearly").is_err());
+        assert!(
+            st.update_rec_rule(a, "Bills", RuleField::Cadence, "yearly")
+                .is_err()
+        );
         st.rename_rec_group("Fun", "Streaming").unwrap();
         assert_eq!(st.rec_assign().unwrap()["Netflix"], "Streaming");
         assert_eq!(st.rec_rules().unwrap()[0].group, "Streaming");
@@ -1220,104 +756,6 @@ mod tests {
         assert!(st.rec_assign().unwrap().is_empty());
         assert_eq!(st.rec_rules().unwrap().len(), 1);
         st.set_rec_assign("X", None).unwrap();
-    }
-
-    #[test]
-    fn a_batch_of_edits_is_all_or_nothing() {
-        let st = Store::in_memory().unwrap();
-        st.0.execute_batch(
-            "INSERT INTO accounts (id, bank, customer_id, account_no) VALUES (1, 'hdfc', 'c', 'n');
-             INSERT INTO txns (id, account_id, date, narration, reference, amount, balance, nth)
-             VALUES (7, 1, '2026-01-01', 'X', '', -100, 900, 0);",
-        )
-        .unwrap();
-        st.apply_edits(&[Edit::Category(7, Some("Gifts".into())), Edit::AddTag(7, "Q1".into())])
-            .unwrap();
-        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
-        assert_eq!(st.manual_tags().unwrap()[&7], vec!["Q1"]);
-        // The second edit fails (a blank tag), so the first must not stay.
-        assert!(st.apply_edits(&[Edit::Category(7, Some("Other".into())), Edit::AddTag(7, " ".into())]).is_err());
-        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
-    }
-
-    #[test]
-    fn a_row_category_set_by_hand_follows_renames_and_deletes() {
-        let st = Store::in_memory().unwrap();
-        st.0.execute_batch(
-            "INSERT INTO accounts (id, bank, customer_id, account_no) VALUES (1, 'hdfc', 'c', 'n');
-             INSERT INTO txns (id, account_id, date, narration, reference, amount, balance, nth)
-             VALUES (7, 1, '2026-01-01', 'X', '', -100, 900, 0);",
-        )
-        .unwrap();
-        st.set_txn_category(7, Some(" Gifts ")).unwrap();
-        assert_eq!(st.manual_categories().unwrap()[&7], "Gifts");
-        assert!(st.categories().unwrap().iter().any(|c| c.0 == "Gifts"));
-        st.rename_category("Gifts", "Presents").unwrap();
-        assert_eq!(st.manual_categories().unwrap()[&7], "Presents");
-        st.set_txn_category(7, None).unwrap();
-        assert!(st.manual_categories().unwrap().is_empty());
-        st.set_txn_category(7, Some("Presents")).unwrap();
-        st.delete_category("Presents").unwrap();
-        assert!(st.manual_categories().unwrap().is_empty());
-    }
-
-    #[test]
-    fn patterns_add_tags_and_tags_need_no_pattern() {
-        let st = Store::in_memory().unwrap();
-        let a = st.add_pattern("Lunch", "", "LUNCHSPOT").unwrap();
-        let b = st.add_pattern("Cafe", "Food", "CAFEX").unwrap();
-        st.set_pattern_tags(a, &["Team Lunch".into(), "work".into(), "work".into()])
-            .unwrap();
-        st.set_pattern_tags(b, &["work".into()]).unwrap();
-        assert_eq!(st.pattern_tags().unwrap()[&a], vec!["Team Lunch", "work"]);
-        assert_eq!(st.patterns_of_tag("work").unwrap(), vec![a, b]);
-        assert_eq!(st.tag_rules().unwrap().len(), 3);
-        assert!(st.set_pattern_tags(a, &["   ".into()]).is_err());
-        // A pattern with no category does not categorize.
-        let c = patterns::Categorizer::from_all(&st.patterns().unwrap()).unwrap();
-        assert!(c.categorize("LUNCHSPOT").is_none());
-        assert_eq!(c.categorize("CAFEX").unwrap().category, "Food");
-        // Deleting a pattern drops its links, not the tag.
-        st.delete_pattern(a).unwrap();
-        assert_eq!(st.patterns_of_tag("Team Lunch").unwrap(), Vec::<i64>::new());
-        assert!(st.tag_colors().unwrap().contains_key("Team Lunch"));
-        // A tag with no pattern and no row.
-        st.create_tag("Solo", Some("#112233")).unwrap();
-        assert_eq!(st.tag_colors().unwrap()["Solo"], "#112233");
-        st.rename_tag("work", "job").unwrap();
-        assert_eq!(st.patterns_of_tag("job").unwrap(), vec![b]);
-        assert!(!st.tag_colors().unwrap().contains_key("work"));
-        st.delete_tag("job").unwrap();
-        assert!(st.pattern_tags().unwrap().is_empty());
-    }
-
-    #[test]
-    fn an_older_database_moves_to_the_new_model() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE patterns (id INTEGER PRIMARY KEY, merchant TEXT NOT NULL, category TEXT NOT NULL, regex TEXT NOT NULL);
-             CREATE TABLE tag_rules (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, regex TEXT NOT NULL);
-             INSERT INTO patterns (merchant, category, regex) VALUES ('Dik', 'Family', 'DIKSHAW');
-             INSERT INTO tag_rules (tag, regex) VALUES ('mom', 'DIKSHAW'), ('club', 'CLUBX');",
-        )
-        .unwrap();
-        let st = Store::init(conn).unwrap();
-        let all = st.patterns().unwrap();
-        assert_eq!(all.len(), patterns::seed().len() + 2);
-        let dik = all.iter().find(|p| p.regex == "DIKSHAW").unwrap();
-        let club = all.iter().find(|p| p.regex == "CLUBX").unwrap();
-        assert_eq!(
-            (dik.category.as_str(), club.category.as_str()),
-            ("Family", "")
-        );
-        let links = st.pattern_tags().unwrap();
-        assert_eq!(
-            (&links[&dik.id], &links[&club.id]),
-            (&vec!["mom".to_string()], &vec!["club".to_string()])
-        );
-        assert!(st.categories().unwrap().iter().any(|c| c.0 == "Family"));
-        // Opening it again changes nothing.
-        assert_eq!(st.patterns().unwrap().len(), all.len());
     }
 
     #[test]
@@ -1350,5 +788,46 @@ mod tests {
             assert_eq!((again.added, again.skipped), (0, s.txns.len()));
         }
         assert_eq!(st.accounts().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_rules_table_with_one_pattern_gets_the_list_and_keeps_rules_and_tags() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE rules;
+             CREATE TABLE rules (
+                 id INTEGER PRIMARY KEY, pos INTEGER NOT NULL,
+                 group_id INTEGER NOT NULL REFERENCES pattern_groups(id) ON DELETE CASCADE,
+                 filter TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+                 builtin INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO pattern_groups (id, label) VALUES (4, 'Cafe');
+             INSERT INTO rules (id, pos, group_id, category) VALUES (9, 0, 4, 'Food');
+             INSERT INTO rule_tags (rule_id, tag) VALUES (9, 'treat');
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let rules = store.rules().unwrap();
+        assert_eq!((rules[0].id, &rules[0].patterns), (9, &vec![4]));
+        assert_eq!(rules[0].tags, ["treat"]);
+        // The tags still go with their rule.
+        store.delete_rule(9).unwrap();
+        let left: i64 = store
+            .0
+            .query_row("SELECT COUNT(*) FROM rule_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn an_older_database_is_refused_and_left_alone() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE accounts (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;")
+            .unwrap();
+        let e = Store::init(c).err().unwrap();
+        assert!(e.to_string().contains("older Bahi"), "{e}");
     }
 }

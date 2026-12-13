@@ -14,7 +14,7 @@ pub mod pdf;
 
 use crate::{
     Txn,
-    backup::{AccountData, Backup, PatternData, Summary as DataSummary, TxnData},
+    backup::{AccountData, Backup, Summary as DataSummary, TxnData},
     patterns::Pattern,
     reports::{
         self, BalanceProjection, Bucket, MonthPace, Options, Period, Recurring, Row, Total,
@@ -24,32 +24,28 @@ use crate::{
 };
 use chrono::{Datelike, NaiveDate};
 
-/// Every row of every account with its merchant and category, newest first. Rows that no rule
-/// claimed (or that a rule called Transfers) are checked for moves between the user's own
-/// accounts. The second value counts the rows that matched.
+/// Every row of every account with its merchant and category, newest first. Rows with no
+/// category (or the category Transfers) are checked for moves between the user's own accounts.
+/// The second value counts the rows that matched.
 pub fn collect(
     store: &crate::store::Store,
-    categorizer: &crate::patterns::Categorizer,
-    tag_rules: &crate::tags::TagRules,
+    sorter: &crate::rules::Sorter,
 ) -> Result<(Vec<Tx>, usize), String> {
     use crate::transfers::{Leg, match_own};
-    let mut txs = Vec::new();
-    let mut manual = store.manual_tags().map_err(|e| e.to_string())?;
-    let mut set_cat = store.manual_categories().map_err(|e| e.to_string())?;
-    for a in store.accounts().map_err(|e| e.to_string())? {
-        for (id, txn) in store.txns_with_ids(a.id).map_err(|e| e.to_string())? {
-            let p = categorizer.categorize(&txn.narration);
-            txs.push(Tx {
-                id,
-                tags: manual.remove(&id).unwrap_or_default(),
-                auto_tags: tag_rules.tags_for(&txn.narration),
-                account_id: a.id,
-                merchant: p.map(|p| p.merchant.clone()),
-                category: set_cat.remove(&id).or_else(|| p.map(|p| p.category.clone())),
-                txn,
-            });
-        }
-    }
+    let mut txs: Vec<Tx> = store
+        .stored_rows()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| Tx {
+            id: r.id,
+            account_id: r.account_id,
+            merchant: sorter.merchant(&r.txn.narration).map(|p| p.label.clone()),
+            category: r.category,
+            tags: r.tags,
+            edited: r.edited,
+            txn: r.txn,
+        })
+        .collect();
     let open: Vec<usize> = (0..txs.len())
         .filter(|&i| txs[i].category.as_deref().is_none_or(|c| c == "Transfers"))
         .collect();
@@ -73,7 +69,7 @@ pub fn collect(
     Ok((txs, own_moves))
 }
 
-/// One row with the merchant and category that the rules gave it.
+/// One row with the merchant that the patterns gave it, and its category and tags.
 #[derive(Debug, Clone)]
 pub struct Tx {
     /// Database id. Tags are kept by it.
@@ -81,20 +77,18 @@ pub struct Tx {
     pub account_id: i64,
     pub txn: Txn,
     pub merchant: Option<String>,
+    /// `None` is Uncategorized.
     pub category: Option<String>,
-    /// Tags added by hand.
+    /// Sorted. They come from rules and from the user.
     pub tags: Vec<String>,
-    /// Tags from tag rules.
-    pub auto_tags: Vec<String>,
+    /// The user changed the category or the tags by hand, so rules leave the row alone.
+    pub edited: bool,
 }
 
 impl Tx {
-    /// Hand and rule tags together, sorted, each once.
+    /// The tags of the row, sorted, each once.
     pub fn all_tags(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tags.iter().chain(&self.auto_tags).cloned().collect();
-        v.sort();
-        v.dedup();
-        v
+        self.tags.clone()
     }
 }
 
@@ -103,10 +97,9 @@ pub struct Input<'a> {
     pub txs: &'a [Tx],
     /// Every pattern, built-in too.
     pub patterns: &'a [Pattern],
-    /// Tags each pattern adds, by pattern id.
-    pub pattern_tags: &'a std::collections::HashMap<i64, Vec<String>>,
+    /// Every rule, in the order it runs.
+    pub rules: &'a [crate::rules::Rule],
     pub categories: &'a [String],
-    pub tag_rules: &'a [crate::tags::TagRule],
     /// Tag to "#RRGGBB".
     pub tag_colors: &'a std::collections::HashMap<String, String>,
     /// Categories left out of every total. Empty when the user counts transfers.
@@ -531,22 +524,13 @@ pub fn data_toml(i: &Input) -> Result<String, String> {
                     merchant: t.merchant.clone(),
                     category: t.category.clone(),
                     tags: t.tags.clone(),
-                    auto_tags: t.auto_tags.clone(),
+                    edited: t.edited,
                 })
                 .collect(),
         });
     }
     b.categories = i.categories.to_vec();
-    b.patterns = i
-        .patterns
-        .iter()
-        .map(|p| PatternData {
-            merchant: p.merchant.clone(),
-            category: p.category.clone(),
-            regex: p.regex.clone(),
-            tags: i.pattern_tags.get(&p.id).cloned().unwrap_or_default(),
-        })
-        .collect();
+    (b.pattern_groups, b.rules) = crate::backup::groups_and_rules(i.patterns, i.rules);
     b.summary = Some(DataSummary {
         accounts: b.accounts.len(),
         transactions: n,
@@ -591,16 +575,12 @@ pub(crate) mod testdata {
         let t =
             |id, m, day, amount, balance, n: &str, merchant: Option<&str>, cat: Option<&str>| Tx {
                 id: (m * 100 + day) as i64,
-                tags: if merchant == Some("Swiggy") {
-                    vec!["team lunch".into()]
-                } else {
-                    vec![]
+                tags: match merchant {
+                    Some("Swiggy") => vec!["team lunch".into()],
+                    Some("Zomato") => vec!["office".into()],
+                    _ => vec![],
                 },
-                auto_tags: if merchant == Some("Zomato") {
-                    vec!["office".into()]
-                } else {
-                    vec![]
-                },
+                edited: false,
                 account_id: id,
                 txn: Txn {
                     date: d(m, day),
@@ -664,9 +644,8 @@ pub(crate) mod testdata {
             accounts: &a,
             txs: &t,
             patterns: &[],
-            pattern_tags: &Default::default(),
+            rules: &[],
             categories: &[],
-            tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],
             account: None,
@@ -711,9 +690,8 @@ mod tests {
             accounts: &a,
             txs: &t,
             patterns: &[],
-            pattern_tags: &Default::default(),
+            rules: &[],
             categories: &[],
-            tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec![],
             account: Some(2),
@@ -733,9 +711,8 @@ mod tests {
             accounts: &[],
             txs: &[],
             patterns: &[],
-            pattern_tags: &Default::default(),
+            rules: &[],
             categories: &[],
-            tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec![],
             account: None,
@@ -753,9 +730,8 @@ mod tests {
             accounts: &a,
             txs: &t,
             patterns: &[],
-            pattern_tags: &Default::default(),
+            rules: &[],
             categories: &[],
-            tag_rules: &[],
             tag_colors: &Default::default(),
             exclude: vec!["Transfers".into()],
             account: None,

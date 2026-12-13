@@ -10,4 +10,6 @@ fn main() {
         let i = st.import(bank, &s, f).unwrap();
         println!("{}: {} added", bank.name(), i.added);
     }
+    // Rows put in by other means (a test script) get their category and tags too.
+    st.apply_rules(false).unwrap();
 }

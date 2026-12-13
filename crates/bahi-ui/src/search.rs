@@ -3,6 +3,7 @@
 //! Write `\-` to search for a real dash at the start of a word. Values with spaces go in quotes.
 
 use crate::data::{Data, Tx};
+use bahi_core::filter::{Cmp, cmp_of, paise, unquote, words};
 
 /// The filters, with a hint for each. Shown as suggestions while typing.
 pub const PARAMS: [(&str, &str); 7] = [
@@ -14,54 +15,6 @@ pub const PARAMS: [(&str, &str); 7] = [
     ("date", "2026-11, >2026-11-15, 2026-01..2026-03"),
     ("type", "debit or credit"),
 ];
-
-#[derive(Debug, PartialEq)]
-enum Cmp<T> {
-    Eq(T),
-    Gt(T),
-    Ge(T),
-    Lt(T),
-    Le(T),
-    Range(T, T),
-}
-
-impl<T: PartialOrd> Cmp<T> {
-    fn test(&self, v: &T) -> bool {
-        match self {
-            Cmp::Eq(a) => v == a,
-            Cmp::Gt(a) => v > a,
-            Cmp::Ge(a) => v >= a,
-            Cmp::Lt(a) => v < a,
-            Cmp::Le(a) => v <= a,
-            Cmp::Range(a, b) => v >= a && v <= b,
-        }
-    }
-}
-
-/// `65`, `>65`, `>=65`, `<65`, `<=65` or `65..70`, with `parse` for each value.
-fn cmp_of<T>(s: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Cmp<T>> {
-    if let Some((a, b)) = s.split_once("..") {
-        return Some(Cmp::Range(parse(a)?, parse(b)?));
-    }
-    for (op, make) in [
-        (">=", Cmp::Ge as fn(T) -> Cmp<T>),
-        ("<=", Cmp::Le),
-        (">", Cmp::Gt),
-        ("<", Cmp::Lt),
-    ] {
-        if let Some(rest) = s.strip_prefix(op) {
-            return Some(make(parse(rest)?));
-        }
-    }
-    Some(Cmp::Eq(parse(s)?))
-}
-
-/// Rupees like "1,000.50" to paise.
-fn paise(s: &str) -> Option<i64> {
-    let s = s.replace(',', "");
-    let v: f64 = s.trim().parse().ok()?;
-    v.is_finite().then(|| (v * 100.0).round() as i64)
-}
 
 #[derive(Debug, PartialEq)]
 enum Filter {
@@ -113,44 +66,23 @@ fn pretty(name: &str) -> &'static str {
     }
 }
 
-/// Split at spaces that are not inside quotes. Returns each word as written.
-fn words(input: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted) = (None, false);
-    for (i, c) in input.char_indices() {
-        if c == '"' {
-            quoted = !quoted;
-        }
-        match (c.is_whitespace() && !quoted, start) {
-            (false, None) => start = Some(i),
-            (true, Some(s)) => {
-                out.push(&input[s..i]);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(s) = start {
-        out.push(&input[s..]);
-    }
-    out
-}
-
-fn unquote(v: &str) -> String {
-    v.replace('"', "")
-}
-
 pub fn parse(input: &str) -> Query {
     let mut q = Query::default();
     let mut free = Vec::new();
     for w in words(input) {
         let Some(rest) = w.strip_prefix('-').filter(|r| !r.is_empty()) else {
             // `\-text` is the text "-text". Any other word is plain.
-            free.push(unquote(w.strip_prefix('\\').filter(|r| r.starts_with('-')).unwrap_or(w)));
+            free.push(unquote(
+                w.strip_prefix('\\')
+                    .filter(|r| r.starts_with('-'))
+                    .unwrap_or(w),
+            ));
             continue;
         };
         let Some((name, value)) = rest.split_once(':') else {
-            q.notes.push(format!("-{rest} needs a value, like -{rest}:text. Write \\-{rest} to search for it."));
+            q.notes.push(format!(
+                "-{rest} needs a value, like -{rest}:text. Write \\-{rest} to search for it."
+            ));
             continue;
         };
         let value = unquote(value);
@@ -170,7 +102,9 @@ pub fn parse(input: &str) -> Query {
                 _ => None,
             },
             _ => {
-                q.notes.push(format!("-{name} is not a filter. Write \\-{name} to search for it."));
+                q.notes.push(format!(
+                    "-{name} is not a filter. Write \\-{name} to search for it."
+                ));
                 continue;
             }
         };
@@ -182,7 +116,9 @@ pub fn parse(input: &str) -> Query {
                     word: w.to_string(),
                 });
             }
-            None => q.notes.push(format!("Cannot read the value of -{name}:{value}.")),
+            None => q
+                .notes
+                .push(format!("Cannot read the value of -{name}:{value}.")),
         }
     }
     q.free = free.join(" ").to_lowercase();
@@ -206,24 +142,16 @@ impl Query {
             && self.filters.iter().all(|f| match f {
                 Filter::Amt(c) => c.test(&t.txn.amount.abs()),
                 Filter::Narration(v) => t.txn.narration.to_lowercase().contains(v),
-                Filter::Merchant(v) => t.merchant.as_deref().is_some_and(|m| m.to_lowercase().contains(v)),
+                Filter::Merchant(v) => t
+                    .merchant
+                    .as_deref()
+                    .is_some_and(|m| m.to_lowercase().contains(v)),
                 Filter::Category(v) => match t.category.as_deref() {
                     None => v == "uncategorized",
                     Some(c) => c.to_lowercase().contains(v),
                 },
                 Filter::Tag(v) => tags.iter().any(|g| g.to_lowercase().contains(v)),
-                Filter::Date(c) => {
-                    let d = t.txn.date.format("%Y-%m-%d").to_string();
-                    let cut = |v: &String| d[..v.len().min(d.len())].to_string();
-                    match c {
-                        Cmp::Eq(v) => d.starts_with(v.as_str()),
-                        Cmp::Gt(v) => cut(v) > *v,
-                        Cmp::Ge(v) => cut(v) >= *v,
-                        Cmp::Lt(v) => cut(v) < *v,
-                        Cmp::Le(v) => cut(v) <= *v,
-                        Cmp::Range(a, b) => cut(a) >= *a && cut(b) <= *b,
-                    }
-                }
+                Filter::Date(c) => c.test_date(t.txn.date),
                 Filter::Debit(debit) => (t.txn.amount < 0) == *debit,
             })
     }
@@ -240,7 +168,9 @@ fn last_word_start(input: &str) -> usize {
     if !open_quote && input.ends_with(char::is_whitespace) {
         return input.len(); // a new word has not started
     }
-    words(input).last().map_or(input.len(), |w| w.as_ptr() as usize - input.as_ptr() as usize)
+    words(input).last().map_or(input.len(), |w| {
+        w.as_ptr() as usize - input.as_ptr() as usize
+    })
 }
 
 /// What a click on a suggestion does to the box: `label` is shown, `text` replaces the last word.
@@ -258,7 +188,11 @@ impl Suggestion {
 }
 
 fn quoted(v: &str) -> String {
-    if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_string() }
+    if v.contains(char::is_whitespace) {
+        format!("\"{v}\"")
+    } else {
+        v.to_string()
+    }
 }
 
 /// Filter names after a `-`, and values after `-name:`. At most 8, none when the word is plain.
@@ -275,7 +209,11 @@ pub fn suggest(input: &str, data: &Data) -> Vec<Suggestion> {
         return PARAMS
             .iter()
             .filter(|(n, _)| n.starts_with(&p) && *n != p)
-            .map(|(n, h)| Suggestion { label: format!("-{n}:"), hint: h.to_string(), text: format!("-{n}:") })
+            .map(|(n, h)| Suggestion {
+                label: format!("-{n}:"),
+                hint: h.to_string(),
+                text: format!("-{n}:"),
+            })
             .collect();
     };
     let p = partial.replace('"', "").to_lowercase();
@@ -290,7 +228,11 @@ pub fn suggest(input: &str, data: &Data) -> Vec<Suggestion> {
         "merchant" => data.txs.iter().filter_map(|t| t.merchant.clone()).collect(),
         "type" => vec!["debit".into(), "credit".into()],
         "amt" | "amount" if p.is_empty() => vec![">1000".into(), "<500".into(), "100..500".into()],
-        "date" => data.txs.iter().map(|t| t.txn.date.format("%Y-%m").to_string()).collect(),
+        "date" => data
+            .txs
+            .iter()
+            .map(|t| t.txn.date.format("%Y-%m").to_string())
+            .collect(),
         _ => Vec::new(),
     };
     if name == "date" {
@@ -303,7 +245,11 @@ pub fn suggest(input: &str, data: &Data) -> Vec<Suggestion> {
         .into_iter()
         .filter(|v| v.to_lowercase().contains(&p) && v.to_lowercase() != p)
         .take(8)
-        .map(|v| Suggestion { label: v.clone(), hint: String::new(), text: format!("-{name}:{} ", quoted(&v)) })
+        .map(|v| Suggestion {
+            label: v.clone(),
+            hint: String::new(),
+            text: format!("-{name}:{} ", quoted(&v)),
+        })
         .collect()
 }
 
@@ -321,11 +267,20 @@ mod tests {
     #[test]
     fn filters_are_read() {
         let q = parse("-amt:65 -narration:Sendhoor lunch");
-        assert_eq!(q.filters, vec![Filter::Amt(Cmp::Eq(6500)), Filter::Narration("sendhoor".into())]);
+        assert_eq!(
+            q.filters,
+            vec![
+                Filter::Amt(Cmp::Eq(6500)),
+                Filter::Narration("sendhoor".into())
+            ]
+        );
         assert_eq!(q.free, "lunch");
         let q = parse(r#"-category:"Food & Drink" -date:2026-01..2026-03"#);
         assert_eq!(q.filters[0], Filter::Category("food & drink".into()));
-        assert_eq!(q.filters[1], Filter::Date(Cmp::Range("2026-01".into(), "2026-03".into())));
+        assert_eq!(
+            q.filters[1],
+            Filter::Date(Cmp::Range("2026-01".into(), "2026-03".into()))
+        );
     }
 
     #[test]
@@ -347,7 +302,10 @@ mod tests {
     fn a_chip_takes_its_filter_out_of_the_box() {
         let q = parse("lunch -amt:>500 -tag:work");
         assert_eq!(q.chips[0].label, "Amount: >500");
-        assert_eq!(q.chips[0].remove_from("lunch -amt:>500 -tag:work"), "lunch -tag:work");
+        assert_eq!(
+            q.chips[0].remove_from("lunch -amt:>500 -tag:work"),
+            "lunch -tag:work"
+        );
     }
 
     #[test]

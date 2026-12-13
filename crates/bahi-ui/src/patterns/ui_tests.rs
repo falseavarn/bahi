@@ -1,0 +1,331 @@
+//! Screens driven without a window: each test draws real frames and sends clicks and keys.
+
+use super::{Pending, Tab};
+use crate::data::Data;
+use crate::{App, Screen, theme};
+use bahi_core::{Statement, Txn, bank::Bank, store::Store};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, pos2, vec2};
+
+struct Win {
+    app: App,
+    ctx: egui::Context,
+    size: egui::Vec2,
+    time: f64,
+    /// Every text of the last frame, with its place.
+    texts: Vec<(String, Rect)>,
+}
+
+fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+        Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+        _ => {}
+    }
+}
+
+impl Win {
+    /// The smallest window the app allows, with three made-up debits no pattern matches.
+    fn new() -> Win {
+        let mut store = Store::in_memory().unwrap();
+        let txns = (1..=3)
+            .map(|d| Txn {
+                date: chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap(),
+                narration: "UPI-CAFE BLUE-CAFEBLUE@PAYTM".into(),
+                reference: String::new(),
+                amount: -35000,
+                balance: 100_000 - 35000 * d as i64,
+            })
+            .collect();
+        let st = Statement {
+            customer_id: "c".into(),
+            account_no: "000011112222".into(),
+            opening: 100_000,
+            closing: 100_000 - 105_000,
+            txns,
+        };
+        store.import(Bank::Axis, &st, "made-up").unwrap();
+        let data = Data::load(&store).unwrap();
+        let app = App::new(":memory:".into(), store, data);
+        let ctx = egui::Context::default();
+        theme::fonts(&ctx);
+        theme::look(&ctx);
+        Win {
+            app,
+            ctx,
+            size: vec2(960.0, 600.0),
+            time: 0.0,
+            texts: vec![],
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        // There is no GPU here to take the font images.
+        out.textures_delta.clear();
+        self.texts.clear();
+        for s in &out.shapes {
+            texts(&s.shape, &mut self.texts);
+        }
+    }
+
+    /// A few frames, so dialogs finish opening.
+    fn settle(&mut self) {
+        for _ in 0..6 {
+            self.frame(vec![]);
+        }
+    }
+
+    /// The place of a text that is fully inside the window.
+    fn find(&self, text: &str) -> Pos2 {
+        let window = Rect::from_min_size(Pos2::ZERO, self.size);
+        let hit = self.texts.iter().find(|(t, _)| t == text);
+        let Some((_, r)) = hit else {
+            panic!("\"{text}\" is not on screen: {:?}", self.texts);
+        };
+        assert!(window.contains_rect(*r), "\"{text}\" is cut off at {r:?}");
+        r.center()
+    }
+
+    fn click(&mut self, text: &str) {
+        self.settle();
+        let pos = self.find(text);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+        self.frame(vec![Event::PointerMoved(pos2(1.0, self.size.y - 1.0))]);
+        self.settle();
+    }
+
+    fn key(&mut self, key: Key) {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![event(true)]);
+        self.frame(vec![event(false)]);
+        self.settle();
+    }
+
+    fn my_rules(&self) -> Vec<bahi_core::rules::Rule> {
+        self.app
+            .data
+            .rules
+            .iter()
+            .filter(|r| !r.builtin)
+            .cloned()
+            .collect()
+    }
+}
+
+#[test]
+fn a_rule_made_from_ticked_rows_is_saved() {
+    let mut w = Win::new();
+    let ids: Vec<i64> = w.app.data.txs.iter().map(|t| t.id).collect();
+    for id in &ids {
+        w.app.store.set_txn_category(*id, Some("Treats")).unwrap();
+    }
+    w.app.reload();
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.tick_for_test(&ids);
+    w.click("Make a rule from these");
+    assert!(w.app.screen == Screen::Patterns && w.app.patterns.rule_form.open);
+    assert!(w.app.patterns.rule_form.new_pattern);
+    w.click("Add rule");
+    assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
+    let mine = w.my_rules();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].category, "Treats");
+    assert!(w.app.data.txs.iter().all(|t| t.merchant.is_some()));
+}
+
+#[test]
+fn the_row_inspector_opens_a_rule() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Transactions;
+    w.app.transactions.selected = Some(0);
+    w.click("Make a rule from this");
+    assert!(w.app.screen == Screen::Patterns && w.app.patterns.rule_form.open);
+}
+
+#[test]
+fn the_keyboard_edits_and_deletes_rows_of_each_list() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Patterns;
+
+    w.app.patterns.tab = Tab::Rules;
+    w.settle();
+    w.key(Key::ArrowDown);
+    w.key(Key::E);
+    let first = w.app.data.rules[0].id;
+    assert_eq!(w.app.patterns.rule_form.editing, Some(first));
+    w.app.patterns.rule_form = Default::default();
+    w.settle();
+    w.key(Key::Delete);
+    assert!(matches!(w.app.patterns.confirm, Some(Pending::Rule { .. })));
+    w.app.patterns.confirm = None;
+
+    w.app.patterns.tab = Tab::Patterns;
+    w.settle();
+    w.key(Key::ArrowDown);
+    w.key(Key::E);
+    assert!(w.app.patterns.pat_form.open && w.app.patterns.pat_form.editing.is_some());
+}
+
+#[test]
+fn every_dialog_fits_the_smallest_window() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Patterns;
+    for (tab, open, buttons) in [
+        (Tab::Patterns, "New pattern", &["Add pattern"][..]),
+        (Tab::Rules, "New rule", &["Add rule"][..]),
+        (Tab::Tags, "New tag", &["Add tag"][..]),
+        (Tab::Categories, "New category", &["Add category"][..]),
+    ] {
+        w.app.patterns.tab = tab;
+        w.click(open);
+        // "New pattern", "New rule" and so on are also the dialog titles.
+        for b in buttons {
+            w.find(b);
+        }
+        w.app.patterns.pat_form = Default::default();
+        w.app.patterns.rule_form = Default::default();
+        w.app.patterns.tag_form = Default::default();
+        w.app.patterns.cat_form = Default::default();
+        w.settle();
+    }
+}
+
+#[test]
+fn a_dropdown_list_stays_above_its_dialog() {
+    let mut w = Win::new();
+    w.app.store.add_category("Treats").unwrap();
+    w.app.reload();
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    w.click("New rule");
+    w.click("Search categories, or type a new one");
+    w.frame(vec![Event::Text("Trea".into())]);
+    // The second press lands on the dialog again while the list is open.
+    w.click("Trea");
+    w.click("Treats");
+    assert_eq!(w.app.patterns.rule_form.category.as_deref(), Some("Treats"));
+}
+
+#[test]
+fn a_new_pattern_shows_the_rows_it_matches() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Patterns;
+    w.click("New pattern");
+    w.app.patterns.pat_form.label = "Cafe Blue".into();
+    w.app.patterns.pat_form.regexes = "CAFEBLUE".into();
+    w.settle();
+    w.find("Matches 3 rows.");
+    w.find("01 Mar 26");
+    // The button is still inside the smallest window.
+    w.click("Add pattern");
+    assert!(!w.app.patterns.pat_form.open, "{:?}", w.app.error);
+}
+
+#[test]
+fn a_typed_category_and_tag_are_made_only_with_the_rule() {
+    let mut w = Win::new();
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Rules;
+    w.click("New rule");
+    w.click("Search categories, or type a new one");
+    w.frame(vec![Event::Text("Gifts".into())]);
+    w.click("Create \"Gifts\"");
+    w.click("Search tags, or type a new one");
+    w.frame(vec![Event::Text("party".into())]);
+    w.click("Create \"party\"");
+    w.key(Key::Escape);
+    let made = |w: &Win| {
+        (
+            w.app
+                .store
+                .categories()
+                .unwrap()
+                .iter()
+                .any(|c| c.0 == "Gifts"),
+            w.app.store.tag_colors().unwrap().contains_key("party"),
+        )
+    };
+    let f = &w.app.patterns.rule_form;
+    assert_eq!(
+        (f.category.as_deref(), &f.tags[..]),
+        (Some("Gifts"), &["party".to_string()][..])
+    );
+    assert_eq!(made(&w), (false, false));
+    let cafe = w
+        .app
+        .store
+        .add_pattern("Cafe Blue", &["CAFEBLUE".into()])
+        .unwrap();
+    let swiggy = w.app.store.find_pattern("Swiggy").unwrap().unwrap();
+    w.app.reload();
+    w.app.patterns.rule_form.patterns = vec![cafe, swiggy];
+    w.click("Add rule");
+    assert!(!w.app.patterns.rule_form.open, "{:?}", w.app.error);
+    assert_eq!(made(&w), (true, true));
+    assert_eq!(w.my_rules()[0].patterns, [cafe, swiggy]);
+}
+
+#[test]
+fn two_ticked_patterns_are_combined() {
+    let mut w = Win::new();
+    w.app.store.add_pattern("Aaa one", &["ONE".into()]).unwrap();
+    w.app.store.add_pattern("Aaa two", &["TWO".into()]).unwrap();
+    w.app.reload();
+    w.app.screen = Screen::Patterns;
+    w.app.patterns.tab = Tab::Patterns;
+    w.click("Edit");
+    w.click("Aaa one");
+    w.click("Aaa two");
+    w.find("2 ticked");
+    w.click("Combine");
+    // The question first. Its button has the same word as the one behind it.
+    w.settle();
+    let pos = w
+        .texts
+        .iter()
+        .rfind(|(t, _)| t == "Combine")
+        .map(|(_, r)| r.center())
+        .unwrap();
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![Event::PointerMoved(pos)]);
+    w.frame(vec![press(true)]);
+    w.frame(vec![press(false)]);
+    w.settle();
+    let joined = w
+        .app
+        .data
+        .patterns
+        .iter()
+        .find(|p| p.label == "Aaa one")
+        .unwrap();
+    assert_eq!(joined.regexes, ["ONE", "TWO"]);
+    assert!(w.app.patterns.combine.is_none());
+}

@@ -13,7 +13,7 @@ Bahi is open source (MIT). It is in early development, version 0.0.0. The name c
 * Bahi checks every row against the bank's balances and the total against the closing balance. An import that does not reconcile is rejected.
 * About 110 built-in rules name common merchants (Swiggy, Zomato, Amazon and more). You can add your own regex rules, which run first.
 * Breakdowns by day, week, month, year and financial year (April to March). Category and merchant totals. Month and financial-year projections. A balance projection. Charges that repeat.
-* Tags on any row (for example Food, tagged "team lunch"), by hand or by tag rules. The Patterns screen asks for a category for each group of uncategorized debits and offers 16 preset tag ideas. Tags have colors: 12 presets, any custom color, and a new tag gets one automatically.
+* One category and any number of tags on each row (for example Food, tagged "team lunch"). Patterns name the merchant, and you can combine them. Rules take one or more patterns and give the category and tags, with optional conditions such as the amount. A hand change stays, and rules do not undo it.
 * Moves between your own accounts are found and left out of spending and income.
 * Five screens: Overview, Transactions, Outlook, Patterns, Accounts. Press Ctrl+1 to 5 to switch. Press Ctrl+O to import files.
 
@@ -50,7 +50,7 @@ cargo clippy --workspace --all-targets
 
 The workspace has two crates:
 
-* `crates/bahi-core` has the model, the PDF reader, the bank parsers, the patterns, the SQLite store and the reports. It has no UI code.
+* `crates/bahi-core` has the model, the PDF reader, the bank parsers, the patterns and rules, the SQLite store and the reports. It has no UI code.
 * `crates/bahi-ui` has the egui app. It calls `bahi-core` and holds no business logic.
 
 To add a bank, write one parser in `crates/bahi-core/src` that returns a `Statement`. Add the bank to `bank.rs` so it is detected from header text. A parser must reject a file that does not reconcile.
@@ -61,7 +61,7 @@ Two environment variables help to check screens without a screenshot tool. `BAHI
 
 ## Place in falseavarn
 
-Bahi is a falseavarn app. It owns its statements, accounts, transactions and patterns. It shares no data with other apps. A budget app may read spending totals later. No contract exists yet.
+Bahi is a falseavarn app. It owns its statements, accounts, transactions, patterns and rules. It shares no data with other apps. A budget app may read spending totals later. No contract exists yet.
 
 Terms, Privacy and Support are on falseavarn.com.
 

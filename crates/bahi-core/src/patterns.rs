@@ -1,52 +1,44 @@
-//! Match a narration to a merchant and category.
+//! Patterns: a label with regexes, to name the merchant of a narration.
 //!
 //! The narration is turned to capitals with all spaces removed before matching, because banks
 //! break words across lines ("PAID VIA CR ED"). Write patterns without spaces.
 
-use regex::RegexSet;
-
+/// A merchant or payee: a label and a group of regexes. A narration that matches any regex
+/// belongs to the label. A pattern does not give a category or tags. A rule does that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
-    /// 0 for a built-in pattern.
+    /// 0 for a built-in pattern that is not stored yet.
     pub id: i64,
-    pub merchant: String,
-    /// Empty for a pattern that only adds tags. Such a pattern does not categorize.
-    pub category: String,
-    pub regex: String,
+    pub label: String,
+    pub regexes: Vec<String>,
     /// Came with the app. Changing it makes it the user's.
     pub builtin: bool,
 }
 
+/// One line of the seed file: it gives a pattern and the rule that sorts it.
+#[derive(Debug, Clone)]
+pub struct Seed {
+    pub merchant: String,
+    pub category: String,
+    pub regex: String,
+}
+
 const SEED: &str = include_str!("seed_patterns.tsv");
 
-pub fn seed() -> Vec<Pattern> {
+pub fn seed() -> Vec<Seed> {
     SEED.lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
             let mut f = l.split('\t');
             let (merchant, category, regex) =
                 (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
-            Pattern {
-                id: 0,
+            Seed {
                 merchant: merchant.into(),
                 category: category.into(),
                 regex: regex.into(),
-                builtin: true,
             }
         })
         .collect()
-}
-
-/// Every category a rule can give, sorted: the user's first, with the built-in ones.
-pub fn categories(user: &[Pattern]) -> Vec<String> {
-    let mut v: Vec<String> = user
-        .iter()
-        .map(|p| p.category.clone())
-        .chain(seed().into_iter().map(|p| p.category))
-        .collect();
-    v.sort();
-    v.dedup();
-    v
 }
 
 /// A first guess at the merchant name for a narration no rule knows: the first part of the
@@ -121,46 +113,14 @@ pub fn validate(regex: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub struct Categorizer {
-    patterns: Vec<Pattern>,
-    set: RegexSet,
-}
-
-impl Categorizer {
-    /// User patterns come first, then the built-in ones. The first match wins.
-    pub fn new(user: &[Pattern]) -> Result<Categorizer, String> {
-        let all: Vec<Pattern> = user.iter().cloned().chain(seed()).collect();
-        Self::from_all(&all)
-    }
-
-    /// Every pattern, in the order given: the first match wins. A pattern with no category
-    /// is left out, because it only adds tags.
-    pub fn from_all(all: &[Pattern]) -> Result<Categorizer, String> {
-        let patterns: Vec<Pattern> = all
-            .iter()
-            .filter(|p| !p.category.is_empty())
-            .cloned()
-            .collect();
-        let set = RegexSet::new(patterns.iter().map(|p| format!("(?i){}", p.regex)))
-            .map_err(|e| e.to_string())?;
-        Ok(Categorizer { patterns, set })
-    }
-
-    pub fn categorize(&self, narration: &str) -> Option<&Pattern> {
-        let first = self.set.matches(&normalize(narration)).iter().next()?;
-        Some(&self.patterns[first])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn merchant(narration: &str) -> Option<String> {
-        Categorizer::new(&[])
-            .unwrap()
-            .categorize(narration)
-            .map(|p| p.merchant.clone())
+        crate::rules::Sorter::builtin()
+            .merchant(narration)
+            .map(|p| p.label.clone())
     }
 
     #[test]
@@ -184,7 +144,13 @@ mod tests {
     fn seed_patterns_all_compile() {
         let seed = seed();
         assert!(seed.len() > 90);
-        assert!(Categorizer::new(&[]).is_ok());
+        for s in &seed {
+            assert!(validate(&s.regex).is_ok(), "{}", s.merchant);
+        }
+        let mut names: Vec<&str> = seed.iter().map(|s| s.merchant.as_str()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), seed.len(), "one seed line for each merchant");
     }
 
     #[test]
@@ -266,14 +232,16 @@ mod tests {
     fn user_pattern_wins() {
         let mine = Pattern {
             id: 1,
-            merchant: "My landlord".into(),
-            category: "Rent".into(),
-            regex: "JANESMITH".into(),
+            label: "My landlord".into(),
+            regexes: vec!["JANESMITH".into()],
             builtin: false,
         };
-        let c = Categorizer::new(&[mine]).unwrap();
+        let groups: Vec<Pattern> = std::iter::once(mine)
+            .chain(crate::rules::builtin().0)
+            .collect();
+        let s = crate::rules::Sorter::new(&groups, &[]).unwrap();
         assert_eq!(
-            c.categorize("UPI-JANE SMITH-SWIGGY").unwrap().merchant,
+            s.merchant("UPI-JANE SMITH-SWIGGY").unwrap().label,
             "My landlord"
         );
     }

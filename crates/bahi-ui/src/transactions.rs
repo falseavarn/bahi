@@ -27,15 +27,15 @@ enum Dir {
 #[derive(Default)]
 struct Bulk {
     category: Option<String>,
-    /// Take the hand-set category off the rows, so each row's pattern category shows again.
-    use_pattern: bool,
+    /// Drop the hand edits of the rows, so the rules set their category and tags again.
+    reset: bool,
     add: Vec<String>,
     remove: Vec<String>,
 }
 
 impl Bulk {
     fn staged(&self) -> bool {
-        self.use_pattern || self.category.is_some() || !self.add.is_empty() || !self.remove.is_empty()
+        self.reset || self.category.is_some() || !self.add.is_empty() || !self.remove.is_empty()
     }
 }
 
@@ -77,13 +77,23 @@ impl State {
 
     /// Dev only: `BAHI_EDIT=n` opens Edit mode with the first n rows ticked. `BAHI_SEARCH=text` fills the search box.
     pub fn dev_hooks(&mut self, first_ids: &[i64]) {
-        if let Some(n) = std::env::var("BAHI_EDIT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(n) = std::env::var("BAHI_EDIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             self.editing = true;
             self.picked.extend(first_ids.iter().take(n));
         }
         if let Ok(q) = std::env::var("BAHI_SEARCH") {
             self.query = q;
         }
+    }
+
+    /// Edit mode with these rows ticked, as a person does with the boxes.
+    #[cfg(test)]
+    pub fn tick_for_test(&mut self, ids: &[i64]) {
+        self.editing = true;
+        self.picked.extend(ids);
     }
 
     fn waiting(&self) -> usize {
@@ -132,8 +142,17 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     }
     for (&id, want) in &s.pending_tags {
         let Some(t) = by_id.get(&id) else { continue };
-        edits.extend(want.iter().filter(|g| !t.tags.contains(g)).map(|g| Edit::AddTag(id, g.clone())));
-        edits.extend(t.tags.iter().filter(|g| !want.contains(g)).map(|g| Edit::RemoveTag(id, g.clone())));
+        edits.extend(
+            want.iter()
+                .filter(|g| !t.tags.contains(g))
+                .map(|g| Edit::AddTag(id, g.clone())),
+        );
+        edits.extend(
+            t.tags
+                .iter()
+                .filter(|g| !want.contains(g))
+                .map(|g| Edit::RemoveTag(id, g.clone())),
+        );
     }
     let s = &mut app.transactions;
     s.inflight_cat = std::mem::take(&mut s.pending_cat);
@@ -169,66 +188,83 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Row 1: what to look for. Row 2 (below): how the box was understood, and what to type next.
     let full = ui.available_width();
     let mut editing = s.editing;
-    egui::Sides::new().height(34.0).show(ui, |ui| {
-        let width = (full - 640.0).clamp(220.0, 440.0);
-        let r = ui
-            .add(
-                fastframe_ui::Input::new(&mut s.query)
-                    .placeholder("Search, or filter: -amt:>500 -narration:swiggy")
-                    .width(width),
-            )
-            .on_hover_text(SEARCH_HELP);
-        if r.has_focus() {
-            // Tell egui this box wants Tab, or Tab moves the focus away before we see it.
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    r.id,
-                    egui::EventFilter {
-                        tab: true,
-                        ..Default::default()
-                    },
+    egui::Sides::new().height(34.0).show(
+        ui,
+        |ui| {
+            let width = (full - 720.0).clamp(150.0, 440.0);
+            let r = ui
+                .add(
+                    fastframe_ui::Input::new(&mut s.query)
+                        .placeholder("Search, or filter: -amt:>500 -narration:swiggy")
+                        .width(width),
                 )
-            });
-        }
-        search = Some((r.id, r.has_focus()));
-        let mut all_cats = vec![("Uncategorized".to_string(), "Uncategorized".to_string())];
-        all_cats.extend(cats.iter().map(|c| (c.clone(), c.clone())));
-        theme::dropdown(ui, "tx_category", &mut s.category, "Any category", 160.0, all_cats);
-        let tags: Vec<_> = app
-            .data
-            .tags
-            .iter()
-            .map(|(t, n)| (t.clone(), format!("{t} ({n})")))
-            .collect();
-        theme::dropdown(ui, "tx_tag", &mut s.tag, "Any tag", 140.0, tags);
-        theme::choice(
-            ui,
-            &mut s.dir,
-            &[(Dir::All, "All"), (Dir::Debits, "Debits"), (Dir::Credits, "Credits")],
-        );
-    }, |ui| {
-        // The mode switch sits alone at the right edge: it changes what the whole table does.
-        // The segmented control takes the width it is offered, so offer only what it needs.
-        ui.allocate_ui_with_layout(
-            egui::vec2(126.0, 34.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| theme::choice(ui, &mut editing, &[(false, "View"), (true, "Edit")]),
-        );
-    });
+                .on_hover_text(SEARCH_HELP);
+            if r.has_focus() {
+                // Tell egui this box wants Tab, or Tab moves the focus away before we see it.
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        r.id,
+                        egui::EventFilter {
+                            tab: true,
+                            ..Default::default()
+                        },
+                    )
+                });
+            }
+            search = Some((r.id, r.has_focus()));
+            let mut all_cats = vec![("Uncategorized".to_string(), "Uncategorized".to_string())];
+            all_cats.extend(cats.iter().map(|c| (c.clone(), c.clone())));
+            theme::dropdown(
+                ui,
+                "tx_category",
+                &mut s.category,
+                "Any category",
+                160.0,
+                all_cats,
+            );
+            let tags: Vec<_> = app
+                .data
+                .tags
+                .iter()
+                .map(|(t, n)| (t.clone(), format!("{t} ({n})")))
+                .collect();
+            theme::dropdown(ui, "tx_tag", &mut s.tag, "Any tag", 140.0, tags);
+            theme::choice(
+                ui,
+                &mut s.dir,
+                &[
+                    (Dir::All, "All"),
+                    (Dir::Debits, "Debits"),
+                    (Dir::Credits, "Credits"),
+                ],
+            );
+        },
+        |ui| {
+            // The mode switch sits alone at the right edge: it changes what the whole table does.
+            // The segmented control takes the width it is offered, so offer only what it needs.
+            ui.allocate_ui_with_layout(
+                egui::vec2(126.0, 34.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| theme::choice(ui, &mut editing, &[(false, "View"), (true, "Edit")]),
+            );
+        },
+    );
     s.editing = editing;
 
     let q = crate::search::parse(&s.query);
     let hints = crate::search::suggest(&s.query, &app.data);
     // Tab takes the first suggestion. The cursor goes to the end, so the next Tab takes the next level.
-    if let (Some((id, true)), false) = (search, hints.is_empty()) {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-            hints[0].apply(&mut s.query);
-            let end = egui::text::CCursor::new(s.query.chars().count());
-            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            egui::TextEdit::store_state(ui.ctx(), id, state);
-            ui.memory_mut(|m| m.request_focus(id));
-        }
+    if let (Some((id, true)), false) = (search, hints.is_empty())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+    {
+        hints[0].apply(&mut s.query);
+        let end = egui::text::CCursor::new(s.query.chars().count());
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+        egui::TextEdit::store_state(ui.ctx(), id, state);
+        ui.memory_mut(|m| m.request_focus(id));
     }
     let shown: Vec<usize> = app
         .data
@@ -327,10 +363,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut cat_names: Vec<String> = app.data.categories.iter().map(|c| c.0.clone()).collect();
     for t in &app.data.txs {
-        if let Some(c) = &t.category {
-            if !cat_names.contains(c) {
-                cat_names.push(c.clone());
-            }
+        if let Some(c) = &t.category
+            && !cat_names.contains(c)
+        {
+            cat_names.push(c.clone());
         }
     }
     // What the cells show while an edit is waiting or saving: the new value, not the stored one.
@@ -344,7 +380,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         edit,
         cats: cat_names.iter().map(|c| (c.clone(), c.clone())).collect(),
         picked: &app.transactions.picked,
-        tag_items: app.data.tags.iter().map(|t| (t.0.clone(), t.0.clone())).collect(),
+        tag_items: app
+            .data
+            .tags
+            .iter()
+            .map(|t| (t.0.clone(), t.0.clone()))
+            .collect(),
         open_rows: over_cat.keys().chain(over_tags.keys()).copied().collect(),
         over_cat,
         over_tags,
@@ -420,14 +461,18 @@ fn inspector(app: &mut App, ui: &mut egui::Ui, i: usize) {
         .find(|a| a.account.id == t.account_id)
         .map(|a| data::account_name(&a.account))
         .unwrap_or_default();
-    let (narration, merchant) = (t.txn.narration.clone(), t.merchant.clone());
+    let narration = t.txn.narration.clone();
     let meta = format!(
         "{}  \u{00B7}  {account}  \u{00B7}  reference {}",
         t.txn.date.format("%d %b %Y"),
-        if t.txn.reference.is_empty() { "none" } else { &t.txn.reference }
+        if t.txn.reference.is_empty() {
+            "none"
+        } else {
+            &t.txn.reference
+        }
     );
-    let (tags, auto) = (t.tags.clone(), t.auto_tags.clone());
-    let (mut rule, mut edit_tags, mut close) = (false, false, false);
+    let (tags, edited, id) = (t.tags.clone(), t.edited, t.id);
+    let (mut rule, mut edit_tags, mut close, mut reset) = (false, false, false, false);
     ui.add_space(6.0);
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -444,25 +489,33 @@ fn inspector(app: &mut App, ui: &mut egui::Ui, i: usize) {
                 rule = ui
                     .add(fastframe_ui::Button::new("Make a rule from this"))
                     .clicked();
+                if edited {
+                    reset = ui
+                        .add(fastframe_ui::Button::new("Let rules decide"))
+                        .on_hover_text("Drop the hand edits of this row. The rules then set its category and tags.")
+                        .clicked();
+                }
             });
         });
         ui.add(egui::Label::new(RichText::new(&narration).monospace()).selectable(true));
-        if !tags.is_empty() || !auto.is_empty() {
+        if !tags.is_empty() || edited {
             ui.horizontal_wrapped(|ui| {
                 for g in &tags {
                     theme::dot(ui, app.data.tag_color(g));
                     ui.label(theme::muted(g.clone()));
                 }
-                for g in &auto {
-                    theme::dot(ui, app.data.tag_color(g));
-                    ui.label(theme::muted(format!("{g} (from a rule)")));
+                if edited {
+                    ui.label(theme::muted("Edited by hand: rules leave this row alone."));
                 }
             });
         }
     });
     if rule {
-        app.patterns.start_from(&narration, merchant.as_deref());
+        app.patterns.start_rule(&app.data, &[id]);
         app.screen = Screen::Patterns;
+    }
+    if reset {
+        app.save_edits(&ui.ctx().clone(), vec![Edit::Reset(id)]);
     }
     if edit_tags {
         app.transactions.editing = true;
@@ -514,14 +567,19 @@ impl TableDelegate for Rows<'_> {
         let t = &self.data.txs[self.shown[cell.row]];
         if self.edit
             && self.open_rows.contains(&t.id)
-            && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| cell.rect.contains(p))
+            && ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| cell.rect.contains(p))
         {
             self.changes.push(Change::Touch);
         }
         if self.edit && cell.column == 0 {
             let mut on = self.picked.contains(&t.id);
             let before = on;
-            ui.add(fastframe_ui::Toggle::new(&mut on, "").style(&fastframe_ui::toggle_styles::Checkbox));
+            ui.add(
+                fastframe_ui::Toggle::new(&mut on, "")
+                    .style(&fastframe_ui::toggle_styles::Checkbox),
+            );
             if on != before {
                 self.changes.push(Change::Pick(t.id, on));
             }
@@ -548,7 +606,11 @@ impl TableDelegate for Rows<'_> {
                 cell.label(ui, t.merchant.clone().unwrap_or_default());
             }
             4 if self.edit => {
-                let stored = self.over_cat.get(&t.id).cloned().unwrap_or_else(|| t.category.clone());
+                let stored = self
+                    .over_cat
+                    .get(&t.id)
+                    .cloned()
+                    .unwrap_or_else(|| t.category.clone());
                 let mut v = stored.clone();
                 ui.add(
                     Combobox::new(("tx_cat", t.id), &mut v)
@@ -573,7 +635,11 @@ impl TableDelegate for Rows<'_> {
                 };
             }
             5 if self.edit => {
-                let stored = self.over_tags.get(&t.id).cloned().unwrap_or_else(|| t.tags.clone());
+                let stored = self
+                    .over_tags
+                    .get(&t.id)
+                    .cloned()
+                    .unwrap_or_else(|| t.tags.clone());
                 let mut v = stored.clone();
                 ui.add(
                     Combobox::multiple(("tx_tags", t.id), &mut v)
@@ -589,10 +655,10 @@ impl TableDelegate for Rows<'_> {
                 }
             }
             5 => {
-                let all = t.all_tags();
+                let all = &t.tags;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for g in &all {
+                    for g in all {
                         theme::dot(ui, self.data.tag_color(g));
                         ui.label(theme::muted(g.clone()));
                     }
@@ -625,10 +691,17 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
         .is_some_and(|t| t.elapsed() < SAVED_SHOWN);
     ui.add_space(4.0);
     let mut flush = false;
-    egui::Sides::new().height(24.0).show(ui, |ui| {
-        ui.label(RichText::new(format!("{}  Editing", icon::PENCIL_SIMPLE)).color(theme::EMBER));
-        ui.label(theme::muted("Change a category or tags in the table. It saves when you pause."));
-    }, |ui| {
+    egui::Sides::new().height(24.0).show(
+        ui,
+        |ui| {
+            ui.label(
+                RichText::new(format!("{}  Editing", icon::PENCIL_SIMPLE)).color(theme::EMBER),
+            );
+            ui.label(theme::muted(
+                "Change a category or tags in the table. It saves when you pause.",
+            ));
+        },
+        |ui| {
             if saving {
                 ui.label(theme::muted("Saving"));
                 ui.add(egui::Spinner::new().size(14.0));
@@ -636,13 +709,18 @@ fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add(fastframe_ui::Button::new("Save now")).clicked() {
                     flush = true;
                 }
-                let n = if waiting == 1 { "1 change".to_string() } else { format!("{waiting} changes") };
+                let n = if waiting == 1 {
+                    "1 change".to_string()
+                } else {
+                    format!("{waiting} changes")
+                };
                 ui.label(RichText::new(format!("{n} waiting")).color(theme::WARN));
             } else if recently_saved {
                 ui.label(RichText::new(format!("{}  Saved", icon::CHECK)).color(theme::CREDIT));
                 ui.ctx().request_repaint_after(SAVED_SHOWN);
             }
-    });
+        },
+    );
     app.transactions.flush_now |= flush;
 }
 
@@ -652,10 +730,10 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
     ui.add_space(4.0);
     let mut cats: Vec<String> = app.data.categories.iter().map(|c| c.0.clone()).collect();
     for t in &app.data.txs {
-        if let Some(c) = &t.category {
-            if !cats.contains(c) {
-                cats.push(c.clone());
-            }
+        if let Some(c) = &t.category
+            && !cats.contains(c)
+        {
+            cats.push(c.clone());
         }
     }
     let pairs = |mut v: Vec<String>| -> Vec<(String, String)> {
@@ -673,7 +751,12 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
     let all_tags: Vec<String> = app.data.tags.iter().map(|t| t.0.clone()).collect();
     let busy = app.saving;
     let visible: HashSet<i64> = shown.iter().map(|&i| app.data.txs[i].id).collect();
-    let hidden = app.transactions.picked.iter().filter(|id| !visible.contains(id)).count();
+    let hidden = app
+        .transactions
+        .picked
+        .iter()
+        .filter(|id| !visible.contains(id))
+        .count();
     let (mut apply, mut pattern) = (false, false);
     let s = &mut app.transactions;
     theme::card(ui, |ui| {
@@ -695,51 +778,60 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 pattern = ui
-                    .add_enabled(n > 0, fastframe_ui::Button::new("Make a pattern from these"))
+                    .add_enabled(n > 0, fastframe_ui::Button::new("Make a rule from these"))
                     .clicked();
             });
         });
         ui.add_space(6.0);
         // The fields stay on screen when no row is ticked, so the table below never moves.
         ui.add_enabled_ui(n > 0, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::muted("Category"));
-                ui.add_enabled(
-                    !s.bulk.use_pattern,
-                    Combobox::new("bulk_cat", &mut s.bulk.category)
-                        .placeholder("Leave as it is")
-                        .highlight_matches(true)
-                        .width(190.0)
-                        .items(pairs(cats))
-                        .cleanable(true)
-                        .create(|t| t.trim().to_owned()),
-                );
-                ui.add(
-                    fastframe_ui::Toggle::new(&mut s.bulk.use_pattern, "Use pattern category")
-                        .style(&fastframe_ui::toggle_styles::Checkbox),
-                )
-                .on_hover_text("Take the hand-set category off these rows, so each row's pattern category shows again");
-                ui.add_space(8.0);
-                ui.label(theme::muted("Add tags"));
-                ui.add(
-                    Combobox::multiple("bulk_add", &mut s.bulk.add)
-                        .placeholder("None")
-                        .highlight_matches(true)
-                        .width(200.0)
-                        .items(pairs(all_tags))
-                        .create(|t| bahi_core::tags::normalize(t).unwrap_or_default()),
-                );
-                ui.add_space(8.0);
-                ui.label(theme::muted("Remove tags"));
-                ui.add(
-                    Combobox::multiple("bulk_remove", &mut s.bulk.remove)
-                        .placeholder("None")
-                        .highlight_matches(true)
-                        .empty_text("No hand tag on these rows")
-                        .width(200.0)
-                        .items(pairs(held))
-                        .create(|_| String::new()),
-                );
+            // Each label sits above its field, so the fields line up in one row in a narrow window.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.vertical(|ui| {
+                    ui.label(theme::muted("Category"));
+                    ui.add_enabled(
+                        !s.bulk.reset,
+                        Combobox::new("bulk_cat", &mut s.bulk.category)
+                            .placeholder("Leave as it is")
+                            .highlight_matches(true)
+                            .width(190.0)
+                            .items(pairs(cats))
+                            .cleanable(true)
+                            .create(|t| t.trim().to_owned()),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(theme::muted("Add tags"));
+                    ui.add(
+                        Combobox::multiple("bulk_add", &mut s.bulk.add)
+                            .placeholder("None")
+                            .highlight_matches(true)
+                            .width(200.0)
+                            .items(pairs(all_tags))
+                            .create(|t| bahi_core::tags::normalize(t).unwrap_or_default()),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(theme::muted("Remove tags"));
+                    ui.add(
+                        Combobox::multiple("bulk_remove", &mut s.bulk.remove)
+                            .placeholder("None")
+                            .highlight_matches(true)
+                            .empty_text("No tag on these rows")
+                            .width(200.0)
+                            .items(pairs(held))
+                            .create(|_| String::new()),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(""); // lines the box up with the fields
+                    ui.add(
+                        fastframe_ui::Toggle::new(&mut s.bulk.reset, "Let rules decide")
+                            .style(&fastframe_ui::toggle_styles::Checkbox),
+                    )
+                    .on_hover_text("Drop the hand edits of these rows, so the rules set their category and tags again");
+                });
             });
             s.bulk.add.retain(|g| !g.is_empty());
             s.bulk.remove.retain(|g| !g.is_empty());
@@ -771,14 +863,8 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         });
     });
     if pattern {
-        let narrations: Vec<&str> = app
-            .data
-            .txs
-            .iter()
-            .filter(|t| app.transactions.picked.contains(&t.id))
-            .map(|t| t.txn.narration.as_str())
-            .collect();
-        app.patterns.start_from_many(&narrations);
+        let ids: Vec<i64> = app.transactions.picked.iter().copied().collect();
+        app.patterns.start_rule(&app.data, &ids);
         app.transactions.picked.clear();
         app.screen = Screen::Patterns;
     }
@@ -786,9 +872,11 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
         let b = &app.transactions.bulk;
         let mut edits = Vec::new();
         for &id in &app.transactions.picked {
-            if b.use_pattern {
-                edits.push(Edit::Category(id, None));
-            } else if let Some(c) = &b.category {
+            if b.reset {
+                edits.push(Edit::Reset(id));
+                continue;
+            }
+            if let Some(c) = &b.category {
                 edits.push(Edit::Category(id, Some(c.clone())));
             }
             edits.extend(b.add.iter().map(|g| Edit::AddTag(id, g.clone())));
@@ -802,8 +890,8 @@ fn bulk_card(app: &mut App, ui: &mut egui::Ui, shown: &[usize]) {
 /// What Apply will do, in a sentence.
 fn summary(b: &Bulk, rows: usize) -> String {
     let mut parts = Vec::new();
-    if b.use_pattern {
-        parts.push("use the pattern category".to_string());
+    if b.reset {
+        parts.push("let the rules decide".to_string());
     } else if let Some(c) = &b.category {
         parts.push(format!("set the category to {c}"));
     }
@@ -813,5 +901,9 @@ fn summary(b: &Bulk, rows: usize) -> String {
     if !b.remove.is_empty() {
         parts.push(format!("remove {}", b.remove.join(", ")));
     }
-    format!("Will {} on {rows} {}.", parts.join("; "), if rows == 1 { "row" } else { "rows" })
+    format!(
+        "Will {} on {rows} {}.",
+        parts.join("; "),
+        if rows == 1 { "row" } else { "rows" }
+    )
 }

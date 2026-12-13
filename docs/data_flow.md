@@ -1,16 +1,15 @@
 # Data flow
 
-All of this is built. `pdf::to_text` (PDF and password to text rows), `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `patterns::Categorizer` (narration to merchant and category; every stored pattern, yours first, then built-in, built with `Categorizer::from_all`; a tags-only pattern is skipped) runs when rows are loaded. Category and tags are not stored on a row, except hand tags (`txn_tags`) and colors (`tag_colors`). Nothing leaves the computer.
+All of this is built. `pdf::to_text` (PDF and password to text rows), `bank::parse_any` (detect, then the parser `hdfc`, `axis` or `idfc`: text to `Statement`) and `store::Store::import` (`Statement` to SQLite). `import` then calls `Store::apply_rules(false)` (`sorting.rs`): it builds a `rules::Sorter` from the stored patterns and rules and writes the category and tags of each row that is not edited. The merchant name is not stored. `Data::load` gets it from the same `Sorter`. Nothing leaves the computer.
 
 ```mermaid
 flowchart LR
   F[PDF or TXT statement] -->|password if needed| P[Parser]
-  P --> A[Account by customer ID]
-  P --> T[Transactions]
-  R[Regex patterns] --> C[Categorizer]
-  T --> C
-  C --> DB[(Local SQLite)]
-  DB --> V[Breakdowns and projections]
+  P --> I[Store::import]
+  I --> DB[(Local SQLite)]
+  DB --> S[rules::Sorter: patterns and rules]
+  S -->|category and tags of rows not edited| DB
+  DB --> V[Screens, reports, projections]
 ```
 
 ## UI (built)
@@ -19,9 +18,9 @@ flowchart LR
 flowchart LR
   U[User: drop or choose file] --> J[Worker thread: pdf::to_text and bank::parse_any]
   J --> M[App::finish_jobs: Store::import]
-  M --> L[Data::load: rows, Categorizer, accounts]
+  M --> L[Data::load: rows, Sorter, accounts]
   L --> S[Screens: overview, transactions, outlook, recurring, patterns, accounts]
-  S -->|create, edit, delete category, pattern or tag; set label| M2[Store]
+  S -->|create, edit, delete category, pattern, rule or tag; set label| M2[Store]
   M2 --> L
 ```
 
@@ -31,25 +30,32 @@ Files: `crates/bahi-ui/src/main.rs` (shell and import jobs), `data.rs` (load), o
 
 ## Export and backup
 
-Store -> `export::collect` (categorize, match own transfers) -> `Report::build` (sums, projections) -> PDF, HTML, CSV writers. `export::data_toml` and `Store::backup` write TOML straight from the rows. `Store::restore` reads a backup, checks all of it, then adds rows through the same `import` path as a statement, so duplicates are skipped. Nothing leaves the computer.
+Store -> `export::collect` (stored category and tags, merchant from the `Sorter`, match own transfers) -> `Report::build` (sums, projections) -> PDF, HTML, CSV writers. `export::data_toml` and `Store::backup` write TOML straight from the rows. `Store::restore` reads a version 2 backup and checks all of it. It then adds colors, categories, patterns, rules and rows, and last the hand edits of edited rows. Rows use the same `import` path as a statement, so duplicates are skipped. Nothing leaves the computer.
 
-## Tags
+## Category and tags of a row
 
-Hand tags: Transactions detail pane -> `Store::add_tag` -> `txn_tags`. Pattern tags: `pattern_tags` joined to `patterns` (`Store::tag_rules`) -> `TagRules::tags_for(narration)` in `export::collect`. One pattern can add many tags, and a tag can have no pattern. Both reach `Tx::all_tags`, then the screens, reports and exports. A new tag gets a color in `Store::ensure_color` (`tags::suggest_color`), stored in `tag_colors`. A backup carries categories, patterns with their tags, hand tags (by row key) and colors.
+Each row holds its own `category` and tags (`txn_tags`). Two sources write them:
+
+1. Rules: `Store::apply_rules(false)` after an import or a change to patterns or rules. Edited rows stay as they are.
+2. Hand: the Transactions screen -> `Store::apply_edits`. The row becomes `edited`. `Edit::Reset` clears `edited` and runs the rules on the row.
+
+"Apply rules to all rows" (`apply_rules(true)`) changes all rows and clears `edited`. A new tag gets a color in `Store::ensure_color`, stored in `tag_colors`.
 
 ## Edit mode (Transactions)
 
-`transactions.rs` `Rows::cell` (Edit mode) reports `Change` values. Inline ones go into `State::pending_cat` and `pending_tags` (the cells show them at once). `transactions::tick` (every frame) waits until the person has paused for 1 s (the pointer on an edited row or an open menu counts as busy; leaving Edit mode or the screen, or "Save now", saves at once), builds `store::Edit` values and calls `App::save_edits`. That spawns a worker thread: it opens its own `Store`, runs `Store::apply_edits` in one transaction, runs `Data::load`, and sends the new `Data` back over `save_rx`. `App::finish_saves` swaps it in and calls `State::saved`. One save runs at a time. The bulk card stages `Bulk` fields and runs the same path when Apply is pressed. `export::collect` reads `Store::manual_categories` and lets it win over the pattern category. Inline create in `category_picker` and `tag_picker` (`patterns.rs`) saves the new name at once (`Store::add_category`, `Store::create_tag`) and reloads on the UI thread.
+`transactions.rs` `Rows::cell` (Edit mode) reports `Change` values. Inline ones go into `State::pending_cat` and `pending_tags` (the cells show them at once). `transactions::tick` (every frame) waits until the person has paused for 1 s (the pointer on an edited row or an open menu counts as busy; leaving Edit mode or the screen, or "Save now", saves at once), builds `store::Edit` values and calls `App::save_edits`. That spawns a worker thread: it opens its own `Store`, runs `Store::apply_edits` in one transaction, runs `Data::load`, and sends the new `Data` back over `save_rx`. `App::finish_saves` swaps it in and calls `State::saved`. One save runs at a time. The bulk card stages `Bulk` fields and runs the same path when Apply is pressed. Inline create in `category_picker` and `tag_picker` (`patterns.rs`) saves the new name at once (`Store::add_category`, `Store::create_tag`) and reloads on the UI thread.
 
 Search: `search::parse` reads the box into plain words and filters (`-amt:`, `-narration:` and others); `Query::matches` runs per row; `search::suggest` lists names and values for the word being typed.
 
-## Categories, patterns, tags (CRUD)
+## Categories, patterns, rules, tags (CRUD)
 
-UI (`patterns.rs` dialogs and confirms) -> `Store` (`add_category`, `rename_category`, `delete_category`, `add_pattern`, `update_pattern`, `delete_pattern`, `set_pattern_tags`, `set_tag_patterns`, `create_tag`, `rename_tag`, `delete_tag`) -> SQLite (`categories`, `patterns`, `pattern_tags`, `tag_colors`, `txn_tags`) -> `App::reload` -> `Data::load`. First open of an older database runs `Store::migrate` (version 1).
+UI (`patterns.rs` dialogs and confirms) -> `Store` (`sorting.rs`) -> SQLite (`categories`, `pattern_groups`, `patterns`, `rules`, `rule_tags`, `tag_colors`, `txn_tags`, `txns`) -> `App::reload` -> `Data::load`. The rule dialog shows the matching rows before you save (`rules::Probe`). "Make a rule" on the Transactions screen calls `State::start_rule`, which opens the rule dialog with a pattern and tags from the chosen rows.
+
+The rule dialog keeps a new pattern, category and tag in the form and saves them with the rule. The pattern dialog lists the rows that its regexes match (`rules::Probe`). The edit mode of the Patterns tab calls `Store::combine_patterns`.
 
 ## Files on disk
 
-All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app data folder): `bahi.db`, and the `.before-categories` copy that `Store::open` makes before the version 1 migration. `BAHI_DB` overrides the database path for development. Nothing leaves the computer.
+All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app data folder): `bahi.db`. `BAHI_DB` overrides the database path for development. `Store::open` makes the tables and built-in rules in a new file, and refuses a file of an older version. Nothing leaves the computer.
 
 ## Recurring
 

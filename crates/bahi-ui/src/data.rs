@@ -1,10 +1,10 @@
 //! Everything the screens read. It is loaded from the store, and reloaded after a change.
 
 use bahi_core::{
-    patterns::{Categorizer, Pattern},
+    patterns::Pattern,
     reports::Row,
+    rules::{Rule, Sorter},
     store::{Account, Store},
-    tags::{TagRule, TagRules},
 };
 use chrono::NaiveDate;
 
@@ -29,16 +29,15 @@ pub struct Data {
     pub txs: Vec<Tx>,
     /// Every pattern, the user's first, then the built-in ones. This is the match order.
     pub patterns: Vec<Pattern>,
-    /// Every category with its number of patterns.
+    /// Every rule in the order it runs.
+    pub rules: Vec<Rule>,
+    /// Every category with its number of rules.
     pub categories: Vec<(String, usize)>,
-    /// Tags each pattern adds, by pattern id.
-    pub pattern_tags: std::collections::HashMap<i64, Vec<String>>,
-    pub tag_rules: Vec<TagRule>,
     /// Tag to "#RRGGBB".
     pub tag_colors: std::collections::HashMap<String, String>,
     /// Every tag in use (by hand or by rule) and how many rows carry it.
     pub tags: Vec<(String, usize)>,
-    pub categorizer: Categorizer,
+    pub sorter: Sorter,
     pub as_of: Option<NaiveDate>,
     /// Rows that are one half of a move between two of the user's accounts.
     pub own_moves: usize,
@@ -47,12 +46,10 @@ pub struct Data {
 impl Data {
     pub fn load(store: &Store) -> Result<Data, String> {
         let patterns = store.patterns().map_err(|e| e.to_string())?;
-        let categorizer = Categorizer::from_all(&patterns)?;
+        let rules = store.rules().map_err(|e| e.to_string())?;
+        let sorter = Sorter::new(&patterns, &rules)?;
         let categories = store.categories().map_err(|e| e.to_string())?;
-        let pattern_tags = store.pattern_tags().map_err(|e| e.to_string())?;
-        let tag_rules = store.tag_rules().map_err(|e| e.to_string())?;
-        let rules = TagRules::new(&tag_rules)?;
-        let (txs, own_moves) = bahi_core::export::collect(store, &categorizer, &rules)?;
+        let (txs, own_moves) = bahi_core::export::collect(store, &sorter)?;
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
         for t in &txs {
             for tag in t.all_tags() {
@@ -82,12 +79,11 @@ impl Data {
             accounts,
             txs,
             patterns,
+            rules,
             categories,
-            pattern_tags,
-            tag_rules,
             tag_colors,
             tags,
-            categorizer,
+            sorter,
             as_of,
             own_moves,
         })
@@ -114,7 +110,12 @@ impl Data {
             .iter()
             .filter(|t| account.is_none_or(|a| a == t.account_id))
             .map(|t| {
-                let r = Row { date: t.txn.date, amount: t.txn.amount, category: t.category.clone(), merchant: t.merchant.clone() };
+                let r = Row {
+                    date: t.txn.date,
+                    amount: t.txn.amount,
+                    category: t.category.clone(),
+                    merchant: t.merchant.clone(),
+                };
                 (r, t.txn.narration.clone())
             })
             .collect()
@@ -148,6 +149,20 @@ pub fn account_name(a: &Account) -> String {
 }
 
 impl Data {
+    /// The label of a pattern, by id.
+    pub fn pattern_label(&self, id: i64) -> &str {
+        self.patterns
+            .iter()
+            .find(|p| p.id == id)
+            .map_or("(deleted pattern)", |p| p.label.as_str())
+    }
+
+    /// The patterns of a rule, by label.
+    pub fn rule_label(&self, r: &bahi_core::rules::Rule) -> String {
+        let labels: Vec<&str> = r.patterns.iter().map(|&p| self.pattern_label(p)).collect();
+        labels.join(" or ")
+    }
+
     /// The color of a tag as an egui color, if it has one.
     pub fn tag_color(&self, tag: &str) -> Option<eframe::egui::Color32> {
         let (r, g, b) = bahi_core::tags::parse_color(self.tag_colors.get(tag)?)?;
