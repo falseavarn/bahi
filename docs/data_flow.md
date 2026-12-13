@@ -20,7 +20,7 @@ flowchart LR
   U[User: drop or choose file] --> J[Worker thread: pdf::to_text and bank::parse_any]
   J --> M[App::finish_jobs: Store::import]
   M --> L[Data::load: rows, Categorizer, accounts]
-  L --> S[Screens: overview, transactions, outlook, patterns, accounts]
+  L --> S[Screens: overview, transactions, outlook, recurring, patterns, accounts]
   S -->|create, edit, delete category, pattern or tag; set label| M2[Store]
   M2 --> L
 ```
@@ -50,3 +50,7 @@ UI (`patterns.rs` dialogs and confirms) -> `Store` (`add_category`, `rename_cate
 ## Files on disk
 
 All app files go in `paths::app_dir()` (`falseavarn/bahi` under the local app data folder): `bahi.db`, and the `.before-categories` copy that `Store::open` makes before the version 1 migration. `BAHI_DB` overrides the database path for development. Nothing leaves the computer.
+
+## Recurring
+
+`Data::load` gives `Data::version`. `recurring::show` (UI) calls `bahi_core::recurring::detect(rows, options, as_of)` when `(version, account, Count transfers)` changes, and keeps the series in `State`. `State::reload` reads `Store::rec_groups`, `rec_assign` and `rec_rules`. Each series gets its group from `recurring::group_of`: a hand pick first, then the first matching rule, else none. Group, rule and hand-pick changes go straight to the `Store` (small tables, on the UI thread), then `State::reload` runs again. The series are not stored, so a new statement changes them at the next `Data::load`.

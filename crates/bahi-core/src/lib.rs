@@ -8,6 +8,7 @@ pub mod hdfc;
 pub mod idfc;
 pub mod patterns;
 pub mod pdf;
+pub mod recurring;
 pub mod reports;
 pub mod store;
 pub mod tags;

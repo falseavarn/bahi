@@ -18,7 +18,12 @@ pub struct AccountInfo {
     pub balance: Option<i64>,
 }
 
+/// Counts every `Data::load`, so a screen can tell when its cached numbers are stale.
+static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Data {
+    /// Changes with every load.
+    pub version: u64,
     pub accounts: Vec<AccountInfo>,
     /// Every row of every account, newest first.
     pub txs: Vec<Tx>,
@@ -73,6 +78,7 @@ impl Data {
         }
         let as_of = txs.first().map(|t| t.txn.date);
         Ok(Data {
+            version: LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             accounts,
             txs,
             patterns,

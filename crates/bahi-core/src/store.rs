@@ -6,6 +6,7 @@ use crate::{
     patterns::{self, Pattern},
     tags::{self, TagRule},
 };
+use crate::recurring;
 use chrono::NaiveDate;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
@@ -95,6 +96,24 @@ CREATE TABLE IF NOT EXISTS txn_tags (
 CREATE TABLE IF NOT EXISTS txn_category (
     txn_id   INTEGER PRIMARY KEY REFERENCES txns(id) ON DELETE CASCADE,
     category TEXT NOT NULL
+);
+-- Groups for recurring charges. `pos` is the tab order.
+CREATE TABLE IF NOT EXISTS recurring_groups (
+    name TEXT PRIMARY KEY,
+    pos  INTEGER NOT NULL
+);
+-- A merchant put in a group by hand. It wins over the rules.
+CREATE TABLE IF NOT EXISTS recurring_assign (
+    merchant TEXT PRIMARY KEY,
+    grp      TEXT NOT NULL
+);
+-- Auto-sort rules, tried in `pos` order.
+CREATE TABLE IF NOT EXISTS recurring_rules (
+    id    INTEGER PRIMARY KEY,
+    grp   TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value TEXT NOT NULL,
+    pos   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS imports (
     id         INTEGER PRIMARY KEY,
@@ -459,6 +478,166 @@ impl Store {
             }
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Recurring groups in tab order.
+    pub fn rec_groups(&self) -> Result<Vec<String>> {
+        let mut q = self.0.prepare("SELECT name FROM recurring_groups ORDER BY pos, name")?;
+        q.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// Make a group at the end of the tabs. It must be new.
+    pub fn add_rec_group(&self, name: &str) -> std::result::Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("A group needs a name.".into());
+        }
+        if self.rec_groups().map_err(|e| e.to_string())?.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            return Err(format!("The group \"{name}\" exists already."));
+        }
+        self.0
+            .execute(
+                "INSERT INTO recurring_groups (name, pos) VALUES (?1, (SELECT COALESCE(MAX(pos), 0) + 1 FROM recurring_groups))",
+                [name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(name.to_string())
+    }
+
+    /// The new name must be free. Hand picks and rules follow the name.
+    pub fn rename_rec_group(&self, old: &str, new: &str) -> std::result::Result<(), String> {
+        let new = new.trim();
+        if new == old {
+            return Ok(());
+        }
+        if new.is_empty() {
+            return Err("A group needs a name.".into());
+        }
+        if self.rec_groups().map_err(|e| e.to_string())?.iter().any(|g| g.eq_ignore_ascii_case(new)) {
+            return Err(format!("The group \"{new}\" exists already."));
+        }
+        let e = |e: rusqlite::Error| e.to_string();
+        for sql in [
+            "UPDATE recurring_groups SET name = ?2 WHERE name = ?1",
+            "UPDATE recurring_assign SET grp = ?2 WHERE grp = ?1",
+            "UPDATE recurring_rules SET grp = ?2 WHERE grp = ?1",
+        ] {
+            self.0.execute(sql, params![old, new]).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// The group, the hand picks into it and the rules that point at it go. The charges stay, ungrouped.
+    pub fn delete_rec_group(&self, name: &str) -> Result<()> {
+        for sql in [
+            "DELETE FROM recurring_assign WHERE grp = ?1",
+            "DELETE FROM recurring_rules WHERE grp = ?1",
+            "DELETE FROM recurring_groups WHERE name = ?1",
+        ] {
+            self.0.execute(sql, [name])?;
+        }
+        Ok(())
+    }
+
+    /// Merchants put in a group by hand.
+    pub fn rec_assign(&self) -> Result<HashMap<String, String>> {
+        let mut q = self.0.prepare("SELECT merchant, grp FROM recurring_assign")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Put a merchant in a group by hand, or `None` to let the rules decide again.
+    pub fn set_rec_assign(&self, merchant: &str, group: Option<&str>) -> std::result::Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        match group.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(g) => {
+                let g = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(g)) {
+                    Some(existing) => existing,
+                    None => self.add_rec_group(g)?,
+                };
+                self.0
+                    .execute(
+                        "INSERT INTO recurring_assign (merchant, grp) VALUES (?1, ?2)
+                         ON CONFLICT(merchant) DO UPDATE SET grp = excluded.grp",
+                        params![merchant, g],
+                    )
+                    .map_err(e)?;
+            }
+            None => {
+                self.0.execute("DELETE FROM recurring_assign WHERE merchant = ?1", [merchant]).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Auto-sort rules in the order they are tried.
+    pub fn rec_rules(&self) -> Result<Vec<recurring::Rule>> {
+        let mut q = self.0.prepare("SELECT id, grp, field, value FROM recurring_rules ORDER BY pos, id")?;
+        let rows = q.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, group, field, value) = r?;
+            if let Some(field) = recurring::RuleField::from_code(&field) {
+                out.push(recurring::Rule { id, group, field, value });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add a rule at the end. The value is checked, and the group is made if it is new.
+    pub fn add_rec_rule(&self, group: &str, field: recurring::RuleField, value: &str) -> std::result::Result<i64, String> {
+        let value = recurring::check_rule_value(field, value)?;
+        let e = |e: rusqlite::Error| e.to_string();
+        let group = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(group.trim())) {
+            Some(existing) => existing,
+            None => self.add_rec_group(group)?,
+        };
+        self.0
+            .execute(
+                "INSERT INTO recurring_rules (grp, field, value, pos) VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(pos), 0) + 1 FROM recurring_rules))",
+                params![group, field.code(), value],
+            )
+            .map_err(e)?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    /// Change a rule and keep its place in the order.
+    pub fn update_rec_rule(&self, id: i64, group: &str, field: recurring::RuleField, value: &str) -> std::result::Result<(), String> {
+        let value = recurring::check_rule_value(field, value)?;
+        let e = |e: rusqlite::Error| e.to_string();
+        let group = match self.rec_groups().map_err(e)?.into_iter().find(|x| x.eq_ignore_ascii_case(group.trim())) {
+            Some(existing) => existing,
+            None => self.add_rec_group(group)?,
+        };
+        self.0
+            .execute("UPDATE recurring_rules SET grp = ?2, field = ?3, value = ?4 WHERE id = ?1", params![id, group, field.code(), value])
+            .map_err(e)?;
+        Ok(())
+    }
+
+    pub fn delete_rec_rule(&self, id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM recurring_rules WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Move a rule one place earlier (`up`) or later in the order the rules are tried.
+    pub fn move_rec_rule(&self, id: i64, up: bool) -> Result<()> {
+        let rules = self.rec_rules()?;
+        let Some(i) = rules.iter().position(|r| r.id == id) else {
+            return Ok(());
+        };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < rules.len()) };
+        let Some(j) = j else {
+            return Ok(());
+        };
+        // Write the whole order, so equal positions cannot swap back.
+        let mut order: Vec<i64> = rules.iter().map(|r| r.id).collect();
+        order.swap(i, j);
+        for (pos, id) in order.into_iter().enumerate() {
+            self.0.execute("UPDATE recurring_rules SET pos = ?2 WHERE id = ?1", params![id, pos as i64])?;
+        }
+        Ok(())
     }
 
     /// Categories set by hand on single rows, by row id.
@@ -1015,6 +1194,32 @@ mod tests {
                 .iter()
                 .all(|p| p.regex != "VETCLINIC")
         );
+    }
+
+    #[test]
+    fn recurring_groups_hand_picks_and_rules() {
+        use crate::recurring::RuleField;
+        let st = Store::in_memory().unwrap();
+        st.add_rec_group("Bills").unwrap();
+        assert!(st.add_rec_group("bills").is_err(), "names are unique, ignoring case");
+        st.set_rec_assign("Netflix", Some("Fun")).unwrap(); // makes the group
+        assert_eq!(st.rec_groups().unwrap(), vec!["Bills", "Fun"]);
+        let a = st.add_rec_rule("Bills", RuleField::Merchant, " power ").unwrap();
+        let b = st.add_rec_rule("Fun", RuleField::Cadence, "weekly").unwrap();
+        assert!(st.add_rec_rule("Fun", RuleField::AmountOver, "abc").is_err());
+        st.move_rec_rule(b, true).unwrap();
+        assert_eq!(st.rec_rules().unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![b, a]);
+        assert_eq!(st.rec_rules().unwrap()[1].value, "power");
+        st.update_rec_rule(a, "Bills", RuleField::Merchant, "electric").unwrap();
+        assert_eq!(st.rec_rules().unwrap()[1].value, "electric");
+        assert!(st.update_rec_rule(a, "Bills", RuleField::Cadence, "yearly").is_err());
+        st.rename_rec_group("Fun", "Streaming").unwrap();
+        assert_eq!(st.rec_assign().unwrap()["Netflix"], "Streaming");
+        assert_eq!(st.rec_rules().unwrap()[0].group, "Streaming");
+        st.delete_rec_group("Streaming").unwrap();
+        assert!(st.rec_assign().unwrap().is_empty());
+        assert_eq!(st.rec_rules().unwrap().len(), 1);
+        st.set_rec_assign("X", None).unwrap();
     }
 
     #[test]

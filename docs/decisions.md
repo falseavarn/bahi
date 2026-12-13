@@ -312,3 +312,10 @@ Decision: in View mode a card under the table shows date, account, reference, th
 
 Reason: dev screenshots (`BAHI_SHOT`, now with `BAHI_EDIT=n` and `BAHI_SEARCH=text` hooks) showed View/Edit short of the right edge, a 240 px bulk card and a hidden-row count mismatch.
 Decision: egui `Sides` for the filter bar and the edit strip, with a fixed-width box for the View/Edit control (it takes the width it is offered). The bulk fields sit in one row. The totals share the chip row.
+
+## 2026-12-13: A Recurring screen with groups and auto-sort rules
+
+Reason: the founder asked for a list of subscriptions and other repeating payments, in groups, for four rhythms, with rules that sort them.
+Decision: `bahi-core/src/recurring.rs` finds one series per merchant from debit rows. A series needs 7 payments (daily), 4 (weekly) or 3 (monthly, quarterly), and most gaps must fit the rhythm. A daily or weekly series must keep its amount within 25%, and the others within 2.5 times. A series is lapsed when the next payment is late by more than 3, 7, 10 or 20 days. Groups, hand picks and rules are in three new tables (`recurring_groups`, `recurring_assign`, `recurring_rules`). A hand pick wins, then the first matching rule, else the series is ungrouped. A rule matches merchant text, a category, a cadence or a minimum amount. "Make rule" turns a hand pick into a merchant rule. The screen is Ctrl+4, so Categories is Ctrl+5 and Accounts is Ctrl+6. `Data::version` lets the screen find the series again only when the data changes.
+Rejected: a modal for the rules (the founder works with the table open, so the panel is inline). A stored group on each row (rules would not reach new charges).
+Limits: Outlook still has its own "Charges that repeat" list, so the two can differ. Group and rule actions were not tried by hand; the store logic has tests. The phosphor icon names do not match the font that the app loads (for example `CARET_UP` draws a circled arrow), so each icon needs a screenshot check. `ARROW_FAT_UP` and `ARROW_FAT_DOWN` are good.

@@ -67,7 +67,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(24.0);
         ui.label("Nothing to show yet.");
         ui.label(theme::muted(
-            "Import a statement on the Accounts screen (Ctrl+5).",
+            "Import a statement on the Accounts screen (Ctrl+6).",
         ));
         return;
     };

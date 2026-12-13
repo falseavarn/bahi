@@ -11,6 +11,7 @@ mod outlook;
 mod overview;
 mod paths;
 mod patterns;
+mod recurring;
 mod search;
 mod splash;
 mod theme;
@@ -38,13 +39,14 @@ pub enum Screen {
     Overview,
     Transactions,
     Outlook,
+    Recurring,
     Patterns,
     Accounts,
 }
 
 impl Screen {
     /// Screen, name, shortcut key, icon. The first four sit at the top of the rail, the last at the bottom.
-    const ALL: [(Screen, &'static str, egui::Key, &'static str); 5] = [
+    const ALL: [(Screen, &'static str, egui::Key, &'static str); 6] = [
         (
             Screen::Overview,
             "Overview",
@@ -64,15 +66,21 @@ impl Screen {
             egui_phosphor::regular::TREND_UP,
         ),
         (
+            Screen::Recurring,
+            "Recurring",
+            egui::Key::Num4,
+            egui_phosphor::regular::REPEAT,
+        ),
+        (
             Screen::Patterns,
             "Categories",
-            egui::Key::Num4,
+            egui::Key::Num5,
             egui_phosphor::regular::TAG,
         ),
         (
             Screen::Accounts,
             "Accounts",
-            egui::Key::Num5,
+            egui::Key::Num6,
             egui_phosphor::regular::WALLET,
         ),
     ];
@@ -138,6 +146,7 @@ pub struct App {
     pub transactions: transactions::State,
     pub outlook: outlook::State,
     pub patterns: patterns::State,
+    pub recurring: recurring::State,
     pub export: export::State,
     /// The About dialog is open.
     pub about: bool,
@@ -156,7 +165,7 @@ impl App {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
         {
-            screen = Screen::ALL[n.clamp(1, 5) - 1].0;
+            screen = Screen::ALL[n.clamp(1, 6) - 1].0;
         }
         let first_ids: Vec<i64> = data.txs.iter().map(|t| t.id).collect();
         let mut app = App {
@@ -179,6 +188,7 @@ impl App {
             shot: std::env::var_os("BAHI_SHOT").map(|p| (PathBuf::from(p), 0)),
             overview: Default::default(),
             outlook: Default::default(),
+            recurring: Default::default(),
             patterns: {
                 let mut p = patterns::State::default();
                 p.dev_hooks();
@@ -417,6 +427,7 @@ impl eframe::App for App {
                 Screen::Overview => overview::show(self, ui),
                 Screen::Transactions => transactions::show(self, ui),
                 Screen::Outlook => outlook::show(self, ui),
+                Screen::Recurring => recurring::show(self, ui),
                 Screen::Patterns => patterns::show(self, ui),
                 Screen::Accounts => accounts::show(self, ui),
             }
@@ -508,7 +519,7 @@ impl App {
             let title = Screen::ALL.iter().find(|s| s.0 == self.screen).map_or("", |s| s.1);
             ui.heading(title);
             ui.add_space(12.0);
-            if matches!(self.screen, Screen::Overview | Screen::Transactions | Screen::Outlook) {
+            if matches!(self.screen, Screen::Overview | Screen::Transactions | Screen::Outlook | Screen::Recurring) {
                 let items: Vec<_> = self.data.accounts.iter().map(|a| (a.account.id, data::account_name(&a.account))).collect();
                 theme::dropdown(ui, "account_filter", &mut self.account, "All accounts", 240.0, items);
                 ui.add(fastframe_ui::Toggle::new(&mut self.include_transfers, "Count transfers").style(&fastframe_ui::toggle_styles::Checkbox))
